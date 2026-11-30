@@ -192,6 +192,7 @@ class HLS:
 
         All Track objects' URL will be to another M3U(8) document. However, these documents
         will be Invariant Playlists and contain the list of segments URIs among other metadata.
+        A variant or a media entry that the master lists twice gets one track.
         """
         session_keys = list(self.manifest.session_keys or [])
         if not session_keys:
@@ -236,7 +237,12 @@ class HLS:
             (raw.get("stream_info") or {}).get("req_video_layout")
             for raw in (getattr(self.manifest, "data", None) or {}).get("playlists", [])
         ]
+        variants: set[str] = set()
         for playlist, video_layout in zip(self.manifest.playlists, video_layouts, strict=False):
+            variant = str(playlist)
+            if variant in variants:
+                continue
+            variants.add(variant)
             video_codec: Video.Codec | None = None
             audio_codec: Audio.Codec | None = None
             primary_track_type: type[Audio] | type[Video]
@@ -277,7 +283,7 @@ class HLS:
 
             tracks.add(
                 primary_track_type(
-                    id_=hex(crc32(str(playlist).encode()))[2:],
+                    id_=hex(crc32(variant.encode()))[2:],
                     url=urljoin(playlist.base_uri, playlist.uri),
                     codec=cast(Any, video_codec or audio_codec),
                     language=language,  # HLS manifests do not seem to have language info
@@ -307,9 +313,11 @@ class HLS:
                 )
             )
 
+        entries: set[str] = set()
         for media in self.manifest.media:
-            if not media.uri:
+            if not media.uri or str(media) in entries:
                 continue
+            entries.add(str(media))
 
             joc = 0
             track_type: type[Audio] | type[Subtitle]
@@ -841,6 +849,11 @@ class HLS:
         wanted_segments = [seg for seg in master.segments if seg not in unwanted_segments]
         if ctx.on_segments:
             ctx.on_segments(track, wanted_segments)
+
+        if track.drm and HLS.drop_unsupported_keys(master):
+            log.debug(
+                f"{track.id}: its key tags name key systems unshackle cannot license, using the DRM of the service"
+            )
 
         # Get session DRM as fallback but prefer media playlist keys for accurate KID matching
         if track.drm:
@@ -1600,6 +1613,21 @@ class HLS:
                 unsupported_systems.append(key.method + (f" ({key.keyformat})" if key.keyformat else ""))
         else:
             raise NotImplementedError(f"None of the key systems are supported: {', '.join(unsupported_systems)}")
+
+    @staticmethod
+    def drop_unsupported_keys(manifest: M3U8) -> bool:
+        """Remove every EXT-X-KEY of `manifest` when each one names a DRM system unshackle cannot license; True when it did.
+
+        A service can license such a playlist another way, with the DRM it puts on the track. The download then
+        reads the playlist as one without an EXT-X-KEY, and the track keeps that DRM.
+        """
+        keys = [key for key in (manifest.keys or []) if key is not None]
+        if not keys or any(key.method in ("NONE", "AES-128") or cenc_key(key) for key in keys):
+            return False
+        manifest.keys = []
+        for segment in manifest.segments:
+            segment.keys = []
+        return True
 
     @staticmethod
     def get_drm(
