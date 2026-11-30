@@ -20,21 +20,27 @@ from typing import TYPE_CHECKING, Any, TypedDict
 from urllib.parse import urlparse
 
 import click
-import mediaexport
 import requests
 from click.core import ParameterSource
 from langcodes import Language
 from pymediainfo import MediaInfo
+from rich import filesize
 from rich.console import Group
 from rich.padding import Padding
 from rich.rule import Rule
 from rich.spinner import Spinner
 from rich.table import Table
 
-from unshackle.core import __version__, binaries, login
+from unshackle.core import binaries, login
 from unshackle.core.cdm.choice import choose_cdm
 from unshackle.core.cdm.detect import cdm_system, cdm_type_stub, is_playready_cdm, is_remote_cdm
-from unshackle.core.config import cdm_entry_names_device, config, resolve_cdm_name, resolve_decryption
+from unshackle.core.config import (
+    cdm_entry_names_device,
+    check_filename_replacements,
+    config,
+    resolve_cdm_name,
+    resolve_decryption,
+)
 from unshackle.core.console import SyncLive, console, listing_panel, print_listing
 from unshackle.core.constants import (
     DEFAULT_SAMPLE,
@@ -55,15 +61,14 @@ from unshackle.core.downloaders import (
 from unshackle.core.drm import (
     WHOLE_FILE_DRM,
     MonaLisa,
-    cbcs,
-    own_kids,
     verify,
 )
 from unshackle.core.drm.key_resolution import ContentKeyResolver
+from unshackle.core.drm.verify import has_encrypted_sample_entry
 from unshackle.core.events import events
-from unshackle.core.export_name import ExportNamer, move_export, plural, season_episodes, title_label
+from unshackle.core.export_name import season_episodes
+from unshackle.core.export_writer import ExportWriter
 from unshackle.core.launch import LaunchKeys, launch, load_service_config
-from unshackle.core.manifests.snapshot import capture
 from unshackle.core.mux_step import mux_title
 from unshackle.core.placement import SAMPLE_DIR, Placement, sample_name
 from unshackle.core.providers.tvdb import SEASON_TYPES
@@ -79,7 +84,7 @@ from unshackle.core.remote_protocol import APIErrorCode, coded
 from unshackle.core.run_plan import PlanError, RunOutcome, RunStopped, bitrate_range, check_options
 from unshackle.core.service import Service, grow_session_pool
 from unshackle.core.services import ROUTING_PARAMS, Services
-from unshackle.core.temp import with_task_temp
+from unshackle.core.temp import low_free_space, temp_root, with_task_temp
 from unshackle.core.title_metadata import Enrichment, TitleMetadata, apply_enrich
 from unshackle.core.title_source import KeyArrival, TitleSource
 from unshackle.core.titles import Movie, Movies, Series, Song, Title_T
@@ -88,12 +93,7 @@ from unshackle.core.tracks import Audio, Subtitle, Tracks, Video
 from unshackle.core.tracks.attachment import Attachment
 from unshackle.core.tracks.selection import Skip, TrackSelection, generated_dv_ranges
 from unshackle.core.tracks.subtitle_convert import PYCAPTION_WRITERS, SUBSTATION, build_ass_style
-from unshackle.core.tracks.track import (
-    Track,
-    assert_fragments_decrypted,
-    fix_data_reference_indexes,
-    has_encrypted_sample_entry,
-)
+from unshackle.core.tracks.track import Track, assert_fragments_decrypted, fix_data_reference_indexes
 from unshackle.core.utilities import (
     find_font_with_fallbacks,
     get_debug_logger,
@@ -108,7 +108,7 @@ from unshackle.core.utilities import (
     time_elapsed_since,
 )
 from unshackle.core.utils import tags
-from unshackle.core.utils.bitrate import apply_real_bitrates
+from unshackle.core.utils.bitrate import apply_real_bitrates, manifest_seconds, playlist_size
 from unshackle.core.utils.click_types import (
     AUDIO_CODEC_LIST,
     EPISODE_NUMBER,
@@ -133,6 +133,7 @@ from unshackle.core.vaults import Vaults, load_config_vaults
 if TYPE_CHECKING:
     import pysubs2
 
+    from unshackle.core.api.job_channel import ProgressSink
     from unshackle.core.title_source import ServerKeySource
 
 
@@ -371,7 +372,8 @@ def download_tracks_in_passes(
     concurrently first. The subtitles then download one at a time (a concurrent pass would let one
     failure's cancel silently drop the others, unrecorded), with the event cleared before each.
     Video/audio failures stay fatal. This function clears the event on entry (stale cancel from a
-    prior title) and in ``finally`` (never leave it set for later code).
+    prior title) and on exit (never leave it set for later code). A Ctrl+C leaves it set: a second
+    Ctrl+C while the pool waits must not let the tracks that still run carry on.
 
     ``run_one(track, index)`` downloads a single track. ``on_subtitle_skipped(track)`` records a
     subtitle whose download raised (handled here).
@@ -384,11 +386,21 @@ def download_tracks_in_passes(
     else:
         primary, skippable = indexed, []
 
+    interrupted = False
     try:
         with ThreadPoolExecutor(max_concurrent) as pool:
-            future_to_track = {pool.submit(run_one, track, i): track for i, track in primary}
-            for download in futures.as_completed(future_to_track):
-                download.result()  # a video/audio failure is fatal
+            pending = {pool.submit(run_one, track, i) for i, track in primary}
+            try:
+                # timed: on Windows an untimed wait holds Ctrl+C back until a track ends
+                while pending:
+                    done, pending = futures.wait(pending, timeout=0.5, return_when=futures.FIRST_COMPLETED)
+                    for download in done:
+                        download.result()  # a video/audio failure is fatal
+            except KeyboardInterrupt:
+                # Ctrl+C reaches only this thread; the pool exit waits for the tracks unless they see the cancel
+                interrupted = True
+                DOWNLOAD_CANCELLED.set()
+                raise
 
         for i, track in skippable:
             DOWNLOAD_CANCELLED.clear()
@@ -397,7 +409,63 @@ def download_tracks_in_passes(
             except Exception:
                 on_subtitle_skipped(track)
     finally:
-        DOWNLOAD_CANCELLED.clear()  # never leave a failed track's cancel set for later code
+        if not interrupted:
+            DOWNLOAD_CANCELLED.clear()  # never leave a failed track's cancel set for later code
+
+
+DISK_NEED_FACTOR = 2
+"""Times its estimated track size that a title needs on the temp volume: each encrypted track and its decrypted copy."""
+
+
+class DiskCheck:
+    """One title's free-space preflight against the free space when the title starts; it warns once.
+
+    DASH and ISM tracks count at the start, an HLS track when the HLS step has read its media playlist. Any error
+    ends the check, because it only advises.
+    """
+
+    def __init__(self, tracks: Tracks, warn: Callable[[str], None]) -> None:
+        self.warn = warn
+        self.lock = Lock()
+        self.temp = temp_root()
+        self.need = 0.0
+        self.free = 0
+        self.done = False
+
+        def start() -> float:
+            self.free = shutil.disk_usage(self.temp).free
+            playable: list[Video | Audio] = [*tracks.videos, *tracks.audio]
+            return sum(
+                track.bitrate * seconds / 8
+                for track in playable
+                if track.bitrate and (seconds := manifest_seconds(track))
+            )
+
+        self.add(start)
+
+    def add_segments(self, track: Track, segments: list[Any]) -> None:
+        """Count the media segments of an HLS video or audio track; download workers call it."""
+        if isinstance(track, (Video, Audio)):
+            self.add(lambda: playlist_size(track.bitrate, segments))
+
+    def add(self, size: Callable[[], float]) -> None:
+        """Add the bytes that ``size`` gives and warn when the title now needs more than the free space."""
+        with self.lock:
+            if self.done:
+                return
+            try:
+                self.need += size()
+            except Exception as e:
+                logging.getLogger("download").debug(f"Free-space check skipped: {e!r}")
+                self.done = True
+                return
+            need = int(self.need * DISK_NEED_FACTOR)
+            if self.free < need:
+                self.done = True
+                self.warn(
+                    f"Temp volume {self.temp} has {filesize.decimal(self.free)} free, "
+                    f"the selected tracks need about {filesize.decimal(need)}"
+                )
 
 
 class dl:
@@ -780,7 +848,6 @@ class dl:
         # 2. URL PROCESSING
         if source.startswith("http"):
             proxies_to_try = self.external_subtitle_proxies(source, service)
-            sub_proxy = proxies_to_try[0]
 
             # A. TVer Episode URL Logic -> Use yt-dlp
             if (urlparse(source).hostname or "").lower().endswith("tver.jp"):
@@ -1209,7 +1276,7 @@ class dl:
         default=None,
         help="Use this AniList ID for tagging instead of an automatic search, or a MyAnimeList ID as mal:12345. "
         "Add --enrich to also take its title, year and original language. Combines with one of "
-        "--tmdb, --imdb or --tvdb, which AniList does not know.",
+        "--tmdb, --imdb or --tvdb, which wins over the IDs mapped from AniList.",
     )
     @click.option(
         "--enrich",
@@ -1497,11 +1564,9 @@ class dl:
     def cli(ctx: click.Context, **kwargs: Any) -> dl:
         return dl(ctx, **kwargs)
 
-    EXPORT_LOCK = Lock()
-    export_snapshots: dict[str, dict[str, Any] | None]
     keys: ContentKeyResolver
+    export: ExportWriter | None = None
     _remote_service: ServerKeySource | None = None
-    export_service: TitleSource | None = None
     typed_params: frozenset[str] = frozenset()
 
     def __init__(
@@ -1693,6 +1758,7 @@ class dl:
                         self.log.debug(
                             f"Applied service-specific '{config_key}' overrides for {self.service}: {override_value}"
                         )
+            config.filename_replacements = check_filename_replacements(config.filename_replacements)
 
         self.cdm_override = ctx.params.get("cdm_name")
         cdm_only = ctx.params.get("cdm_only")
@@ -1901,7 +1967,7 @@ class dl:
         merge_video: bool | None = None,
         real_video_bitrate: bool = False,
         real_audio_bitrate: bool = False,
-        progress_sink: Callable[[dict[str, Any]], None] | None = None,
+        progress_sink: ProgressSink | None = None,
         postscript: Sequence[str] = (),
         no_postscript: bool = False,
         all_drm: bool = False,
@@ -1995,11 +2061,12 @@ class dl:
         if export:
             config.directories.exports.mkdir(parents=True, exist_ok=True)
             # a working name until the first write, which renames it after what it holds
-            export_path = config.directories.exports / f"export_{self.service}_{int(time.time())}.json"
-            self.export_service = service
-            self.export_namer = ExportNamer(self.service)
-        else:
-            export_path = None
+            self.export = ExportWriter(
+                config.directories.exports / f"export_{self.service}_{int(time.time())}.json",
+                self.service,
+                service,
+                proxy_requested=self.proxy_requested,
+            )
 
         vbitrate_min, vbitrate_max = bitrate_range(vbitrate_range, "--vbitrate-range", "6000-7000") or (None, None)
         abitrate_min, abitrate_max = bitrate_range(abitrate_range, "--abitrate-range", "128-256") or (None, None)
@@ -2037,7 +2104,7 @@ class dl:
             cdm_only=bool(cdm_only),
             vaults_only=bool(vaults_only),
             best_available=bool(best_available),
-            export=export_path,
+            export=self.export,
         )
 
         config.decryption = resolve_decryption(
@@ -2123,6 +2190,7 @@ class dl:
             cache=service.cache_identity(),
             service=self.service,
             anime=service.ANIME,
+            metadata_provider=service.METADATA_PROVIDER,
             daily=service.DAILY,
             force_daily=self.daily,
             log=self.log,
@@ -2139,9 +2207,9 @@ class dl:
         if list_titles:
             return self.outcome()
 
-        if export_path and isinstance(titles, Series):
+        if self.export and isinstance(titles, Series):
             # before --select-titles and -w drop titles, so a whole season can be told from part of one
-            self.export_namer.seasons = season_episodes(titles)
+            self.export.namer.seasons = season_episodes(titles)
 
         if select_titles and isinstance(titles, Movies) and len(titles) > 1:
             console.print(Padding(Rule("[rule.text]Select Titles"), (1, 2)))
@@ -2638,6 +2706,8 @@ class dl:
                         f"{self.service} gives each one as one file with no segment index."
                     )
 
+            disk_check = None if skip_dl or sample else DiskCheck(title.tracks, self.log.warning)
+
             dl_start_time = time.time()
 
             try:
@@ -2650,6 +2720,7 @@ class dl:
                         title: Title_T,
                         prepare_drm_for: Callable[[AnyTrack], partial],
                         progress_callables: list[partial],
+                        disk_check: DiskCheck | None,
                     ) -> None:
                         track.download(
                             session=track.session or service.session,
@@ -2661,25 +2732,14 @@ class dl:
                             adaptive_workers=adaptive_workers,
                             download_processes=download_processes,
                             progress=progress_callables[i],
+                            on_segments=disk_check.add_segments if disk_check else None,
+                            sample_decrypter=service.sample_decrypter(track),
                         )
-                        if (
-                            track.path
-                            and service.decrypts_samples(track)
-                            and not DOWNLOAD_CANCELLED.is_set()
-                            and not DOWNLOAD_LICENCE_ONLY.is_set()
-                        ):
-                            progress = progress_callables[i]
-                            progress(downloaded="Decrypting", completed=0, total=None)
-                            cbcs.decrypt_file(
-                                track.path, lambda _l, entry: service.get_sample_decrypter(track, entry.index)
-                            )
-                            assert_fragments_decrypted(track.path)
-                            progress(downloaded="Decrypted", completed=100, total=100)
                         # DRM-free and HLS-ClearKey tracks never reach prepare_drm, so export here.
                         # drm=None on purpose: licensed tracks already recorded their DRM/keys
-                        # in prepare_drm, and write_export merges via setdefault.
-                        if export_path:
-                            self.write_export(export_path, title, track)
+                        # in prepare_drm, and record merges via setdefault.
+                        if self.export:
+                            self.export.record(title, track)
 
                     def on_subtitle_skipped(track: Subtitle, *, title: Title_T) -> None:
                         lang = str(track.language)
@@ -2700,6 +2760,7 @@ class dl:
                             title=title,
                             prepare_drm_for=prepare_drm_for,
                             progress_callables=tracks_progress_callables,
+                            disk_check=disk_check,
                         ),
                         skip_subtitle_errors=skip_subtitle_errors,
                         on_subtitle_skipped=partial(on_subtitle_skipped, title=title),
@@ -2734,8 +2795,8 @@ class dl:
                 )
                 self.cleanup_temp_files(temp_external_subs)
                 self.keys.wait_vault_writes()
-                if export_path:
-                    self.log_export_summary()
+                if self.export:
+                    self.export.log_summary()
                 return self.outcome()
             except Exception as e:  # noqa
                 # Reported and swallowed (no re-raise) so the CLI exits cleanly; keep it so the
@@ -2771,13 +2832,13 @@ class dl:
                 )
                 self.cleanup_temp_files(temp_external_subs)
                 self.keys.wait_vault_writes()
-                if export_path:
-                    self.log_export_summary()
+                if self.export:
+                    self.export.log_summary()
                 return self.outcome()
 
             self.keys.wait_vault_writes()
-            if export_path:
-                self.log_export_title(title)
+            if self.export:
+                self.export.log_title(title)
 
             if skip_dl:
                 console.log("Skipped downloads as --skip-dl was used...")
@@ -2915,9 +2976,7 @@ class dl:
 
                 # Now repack the decrypted tracks
                 if progress_sink and any(getattr(t, "needs_repack", False) for t in title.tracks):
-                    progress_sink(
-                        {"phase": "repackaging", "progress": 92.0, "status": "downloading", "active_tracks": []}
-                    )
+                    progress_sink({"phase": "repackaging", "progress": 92.0, "active_tracks": []})
                 with console.status("Repackaging tracks with FFMPEG..."):
                     has_repacked = False
                     # Video tracks whose VUI was folded into the repack pass; skipped in the VUI loop below.
@@ -2978,29 +3037,33 @@ class dl:
                         self.completed_files.append(final_path)
                         self.log.debug(f"Saved: {final_path.name}")
                 elif isinstance(title, (Movie, Episode)):
-                    outputs, mux_sidecars = mux_title(
-                        title,
-                        placement,
-                        log=self.log,
-                        service_tag=self.service,
-                        split_audio=split_audio,
-                        merge_video=merge_video,
-                        audio_expected=not video_only and not no_audio,
-                        skip_subtitles=bool(skip_subtitle_mux),
-                        quality=quality,
-                        range_=range_,
-                        vcodec=vcodec,
-                        generate_dv=generate_dv,
-                        progress_sink=progress_sink,
-                        write_sidecars=partial(
-                            self.output_subtitle_sidecars,
-                            sidecar_subtitles,
-                            sidecar_format=sidecar_format,
-                            original_paths=sidecar_original_paths or None,
+                    try:
+                        outputs, mux_sidecars = mux_title(
+                            title,
+                            placement,
+                            log=self.log,
+                            service_tag=self.service,
+                            split_audio=split_audio,
+                            merge_video=merge_video,
+                            audio_expected=not video_only and not no_audio,
+                            skip_subtitles=bool(skip_subtitle_mux),
+                            quality=quality,
+                            range_=range_,
+                            vcodec=vcodec,
+                            generate_dv=generate_dv,
+                            progress_sink=progress_sink,
+                            write_sidecars=partial(
+                                self.output_subtitle_sidecars,
+                                sidecar_subtitles,
+                                sidecar_format=sidecar_format,
+                                original_paths=sidecar_original_paths or None,
+                            )
+                            if sidecar_subtitles
+                            else None,
                         )
-                        if sidecar_subtitles
-                        else None,
-                    )
+                    except RunStopped as stopped:
+                        self.log.error(stopped.reason)
+                        raise
                     sidecar_files.update(mux_sidecars)
                     for temp_path in sidecar_original_paths.values():
                         temp_path.unlink(missing_ok=True)
@@ -3038,6 +3101,7 @@ class dl:
                             metadata.tvdb_id,
                             metadata.anilist_id,
                             metadata.anime_hint(title),
+                            prefer=metadata.provider_hint(title),
                             session=service.session,
                         )
                         if include_sample:
@@ -3097,8 +3161,8 @@ class dl:
                 run_context["folder"] = str(run_folder)
                 dispatch("success", "run", run_context, postscript)
 
-        if export_path:
-            self.log_export_summary()
+        if self.export:
+            self.export.log_summary()
         if self.skipped_titles:
             if len(self.skipped_titles) == wanted_total:
                 stop = f"Skipped all {wanted_total} titles"
@@ -3143,267 +3207,6 @@ class dl:
             self.log.warning(f"mkvmerge wrote no sample for {source.name}")
 
     @staticmethod
-    def title_to_meta(title: Title_T) -> dict[str, Any]:
-        """Capture the title fields needed to rebuild a Title for output naming on import."""
-        from unshackle.core import wire
-
-        return wire.title_to_meta(title)
-
-    def write_export(self, export: Path, title: Title_T, track: AnyTrack, drm: Any = None) -> None:
-        """Write a shareable mediaexport file usable by ``unshackle import`` and unidl.
-
-        Carries no HTTP session or cookies. The export records the region (country code)
-        only when the export used ``--proxy``, as an import geofence. DRM init data and
-        content keys live once per title. ``drm`` may be None (DRM-free track) or a DRM
-        system without ``to_dict``/``content_keys`` (e.g. ClearKey) - the export still
-        records the track, manifest, chapter and attachment info. unshackle's full track
-        dicts, title meta and manifest snapshot go under ``x-unshackle`` for its own importer.
-        """
-        namer: ExportNamer | None = getattr(self, "export_namer", None)
-        snapshots = getattr(self, "export_snapshots", None)
-        if snapshots is None:
-            snapshots = self.export_snapshots = {}
-        if str(title.id) not in snapshots:
-            try:
-                fresh = capture(title.tracks)
-                snapshots[str(title.id)] = fresh if any(fresh.values()) else None
-            except Exception as e:
-                self.log.warning(f"Not saving the manifest of {title.id} in {export}: {e!r}")
-                snapshots[str(title.id)] = None
-        with self.EXPORT_LOCK:
-            if namer and namer.path:
-                export = namer.path
-            try:
-                doc = mediaexport.read(export) if export.is_file() else mediaexport.Document(service_tag=self.service)
-            except mediaexport.ExportError as e:
-                # a download mid-licensing must not die over the file it exports to
-                self.log.warning(f"Not exporting {title.id}: {export} is not a usable export ({e})")
-                return
-            doc.generator.setdefault("app", "unshackle")
-            doc.generator.setdefault("version", __version__)
-            if not doc.region and getattr(self, "proxy_requested", False):
-                doc.region = (self.export_service and self.export_service.current_region) or ""
-
-            entry = doc.get(str(title.id))
-            if entry is None:
-                entry = self.export_entry(title)
-                doc.add(entry)
-
-            tracks_map = entry.ext("unshackle").setdefault("tracks", {})
-            track_dict = tracks_map.setdefault(str(track.id), track.to_dict())
-            unwanted = (track.data.get("hls") or {}).get("unwanted_segments")
-            if unwanted:
-                track_dict["unwanted_segments"] = unwanted
-            elif unwanted is not None:
-                track_dict.pop("unwanted_segments", None)
-            if saved := snapshots[str(title.id)]:
-                entry.ext("unshackle")["snapshot"] = saved
-            # the row names the track's KIDs, so an import gives the track only their keys
-            track_kids = [kid.hex for kid in own_kids(drm)] if drm is not None else []
-            for row in entry.tracks:
-                if row.get("id") == str(track.id):
-                    row["selected"] = True
-                    if track_kids:
-                        row["kids"] = list(dict.fromkeys([*(row.get("kids") or []), *track_kids]))
-
-            if drm is not None:
-                if hasattr(drm, "to_dict"):
-                    d = drm.to_dict()
-                    own = entry.ext("unshackle").setdefault("drm", [])
-                    if d not in own:
-                        own.append(d)
-                    system = str(d.get("system", "")).lower().replace("cenc", "")
-                    pssh = str(d.get("pssh_b64") or "")
-                    if system and all(x.pssh != pssh or x.system != system for x in entry.drm):
-                        entry.drm.append(mediaexport.Drm(system, pssh))
-                content_keys = getattr(drm, "content_keys", None) or {}
-                pool = doc.key_pool()
-                for kid, key in content_keys.items():
-                    # a KID that already holds a different key must not be overwritten:
-                    # the reader rejects a file that disagrees with itself
-                    if pool.setdefault(kid.hex, key.lower()) != key.lower():
-                        self.log.warning(
-                            f"KID {kid.hex} already has a different key in {export}, keeping the existing one"
-                        )
-                        continue
-                    try:
-                        entry.add_key(kid.hex, key)
-                    except mediaexport.ExportError as e:
-                        # a key the format cannot hold (not 16 bytes of hex) costs the export that key,
-                        # never the download
-                        self.log.warning(f"Not exporting the key for KID {kid.hex}: {e}")
-
-            try:
-                mediaexport.write(export, doc)
-            except (mediaexport.ExportError, OSError) as e:
-                self.log.warning(f"Could not write export {export}: {e}")
-                return
-            if namer:
-                self.rename_export(namer, export, title, track)
-
-    def rename_export(self, namer: ExportNamer, export: Path, title: Title_T, track: AnyTrack) -> None:
-        """Give the run's export a name that tells what it holds, after each write to it.
-
-        The file on disk is complete after each write, so a run that stops early still leaves
-        a usable file with a name that matches what it holds.
-        """
-        first = namer.path is None
-        namer.add(title, track)
-        try:
-            namer.path = move_export(export, namer.name())
-        except OSError as e:
-            self.log.warning(f"Could not rename export {export}: {e}")
-            namer.path = export
-        if first:
-            self.log.info(f"Exporting to {namer.path.name}")
-        elif namer.path != export:
-            self.log.debug(f"Renamed the export to {namer.path.name}")
-
-    def log_export_title(self, title: Title_T) -> None:
-        """Log what the export holds for one title: its track counts and its keys."""
-        namer: ExportNamer | None = getattr(self, "export_namer", None)
-        entry = None
-        if namer and namer.path:
-            try:
-                entry = mediaexport.read(namer.path).get(str(title.id))
-            except (mediaexport.ExportError, OSError) as e:
-                self.log.warning(f"Could not read export {namer.path}: {e}")
-                return
-        if entry is None:
-            self.log.warning(f"Exported nothing for {title_label(title)}")
-            return
-        selected = [r.get("type") for r in entry.tracks if r.get("selected")]
-        self.log.info(
-            f"Exported {title_label(title)}: {selected.count('video')} video, {selected.count('audio')} audio, "
-            f"{plural(selected.count('subtitle'), 'subtitle')}, {plural(len(entry.keys), 'key')}"
-        )
-
-    def log_export_summary(self) -> None:
-        """Log where the run's export is and what it holds, and that it must stay private."""
-        namer: ExportNamer | None = getattr(self, "export_namer", None)
-        if not namer or not namer.path:
-            self.log.warning("Nothing was exported")
-            return
-        try:
-            doc = mediaexport.read(namer.path)
-        except (mediaexport.ExportError, OSError) as e:
-            self.log.warning(f"Could not read export {namer.path}: {e}")
-            return
-        keys = len(doc.key_pool())
-        self.log.info(f"Saved the export to {namer.path}: {plural(len(doc.titles), 'title')}, {plural(keys, 'key')}")
-        if keys:
-            self.log.warning("The export holds content keys: keep it private")
-
-    def export_entry(self, title: Title_T) -> mediaexport.Entry:
-        """A mediaexport entry for ``title``: manifests, chapters, a small track list, no keys yet."""
-        meta = self.title_to_meta(title)
-        all_tracks = [*title.tracks.videos, *title.tracks.audio, *title.tracks.subtitles]
-        primary_url = title.tracks.manifest_url or next(
-            (str(t.url) for t in all_tracks if t.descriptor != Video.Descriptor.URL), ""
-        )
-        manifest_type = next(
-            (t.descriptor.name.lower() for t in all_tracks if t.descriptor != Video.Descriptor.URL), ""
-        )
-        session = self.export_service.session if self.export_service else None
-        # mediaexport drops Cookie and Authorization itself, on write and on read
-        headers = dict(getattr(session, "headers", None) or {})
-        manifests = (
-            [
-                mediaexport.Manifest(
-                    primary_url,
-                    manifest_type,
-                    headers,
-                    role="primary",
-                    content_periods=self.content_periods(all_tracks, primary_url),
-                )
-            ]
-            if primary_url
-            else []
-        )
-        # the whole URL identifies a manifest: two profiles on one endpoint are two manifests
-        seen = {primary_url}
-        for t in all_tracks:
-            url = str(t.url)
-            if t.descriptor in (Video.Descriptor.DASH, Video.Descriptor.ISM) and url not in seen:
-                seen.add(url)
-                manifests.append(
-                    mediaexport.Manifest(
-                        url,
-                        t.descriptor.name.lower(),
-                        role="extra",
-                        content_periods=self.content_periods(all_tracks, url),
-                    )
-                )
-
-        rows = []
-        for t in all_tracks:
-            codec = getattr(t, "codec", None)
-            row: dict[str, Any] = {
-                "id": str(t.id),
-                "type": t.__class__.__name__.lower(),
-                # a subtitle side-load names its file format so another tool can fetch it
-                "codec": (codec.value if isinstance(t, Subtitle) else codec.name).lower() if codec else "",
-                "language": str(t.language) if t.language else "",
-                "bitrate": int(bitrate) if (bitrate := getattr(t, "bitrate", None)) else None,
-            }
-            if isinstance(t, Video):
-                row.update(width=t.width, height=t.height, range=t.range.name.lower() if t.range else "")
-                if t.stereo:
-                    row["stereo"] = True
-            elif isinstance(t, Audio):
-                row.update(channels=str(t.channels) if t.channels else "", atmos=bool(t.joc), descriptive=t.descriptive)
-            elif isinstance(t, Subtitle):
-                row.update(sdh=t.sdh, forced=t.forced, cc=t.cc)
-            if t.descriptor == Video.Descriptor.URL:
-                row["url"] = str(t.url)
-            rows.append({k: v for k, v in row.items() if v not in (None, "")})
-
-        return mediaexport.Entry(
-            id=str(title.id),
-            kind=meta.get("type", "movie"),
-            title=meta.get("name") or "",
-            series=meta.get("series_title") or "",
-            season=meta.get("season"),
-            episode=meta.get("number"),
-            year=meta.get("year"),
-            language=meta.get("language") or "",
-            artist=meta.get("artist") or "",
-            album=meta.get("album") or "",
-            track_number=meta.get("track"),
-            manifests=manifests,
-            chapters=[
-                {"start_ms": mediaexport.ts_ms(c.timestamp), "title": c.name or ""}
-                for c in (title.tracks.chapters or [])
-            ],
-            tracks=rows,
-            extensions={
-                "x-unshackle": {
-                    "meta": meta,
-                    "tracks": {},
-                    "attachments": [a.to_dict() for a in (title.tracks.attachments or []) if a.url],
-                }
-            },
-        )
-
-    @staticmethod
-    def content_periods(tracks: Sequence[Track], url: str) -> list[str]:
-        """The ids of the DASH periods a service kept in the manifest at ``url``, empty when it filtered none.
-
-        An import re-fetches the manifest without the service, so its period filter must travel in the export.
-        Empty also when a kept period has no id, since an id allow-list cannot name it.
-        """
-        dash = next(
-            (d for t in tracks if (d := t.data.get("dash") or {}).get("filtered_period_ids") and str(t.url) == url),
-            None,
-        )
-        if dash is None:
-            return []
-        kept = [
-            p.get("id") for p in dash["manifest"].findall("Period") if p.get("id") not in dash["filtered_period_ids"]
-        ]
-        return kept if all(kept) else []
-
-    @staticmethod
     def failure_lines(e: BaseException) -> list[str]:
         """Return the header and the one line that report a failed download.
 
@@ -3417,10 +3220,18 @@ class dl:
             line = f"{type(e).__name__}: {e}"
             if retries_exhausted(e):
                 line += f", {'; '.join(e.__notes__)}"
+            if free := low_free_space(e):
+                line = line.removesuffix(".") + free
         return [":x: Download Failed...", f"   {line}"]
 
     def start_key_resolution(
-        self, service: TitleSource, *, cdm_only: bool, vaults_only: bool, best_available: bool, export: Path | None
+        self,
+        service: TitleSource,
+        *,
+        cdm_only: bool,
+        vaults_only: bool,
+        best_available: bool,
+        export: ExportWriter | None,
     ) -> None:
         """Build the run's content-key resolution and make its verified decrypt the decrypt hook."""
         self.keys = ContentKeyResolver(
@@ -3432,7 +3243,7 @@ class dl:
             cdm_only=cdm_only,
             vaults_only=vaults_only,
             best_available=best_available,
-            export=partial(self.write_export, export) if export else None,
+            export=export.record if export else None,
             debug_logger=self.debug_logger,
         )
         verify.DECRYPT_HOOK = self.keys.decrypt_verified

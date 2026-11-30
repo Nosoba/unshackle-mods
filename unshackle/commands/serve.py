@@ -58,7 +58,7 @@ class _MaskAccessKey(logging.Filter):
 
 
 def _install_session_store(app: web.Application) -> None:
-    """Start the remote session store's idle sweep with the app and stop it, bridges included, on cleanup."""
+    """Start the remote session store's idle sweep with the app and close the store on cleanup."""
     from unshackle.core.api.session_store import get_session_store
 
     session_store = get_session_store()
@@ -67,8 +67,7 @@ def _install_session_store(app: web.Application) -> None:
         await session_store.start_cleanup_loop()
 
     async def stop(_app: web.Application) -> None:
-        await session_store.cancel_all_bridges()
-        await session_store.stop_cleanup_loop()
+        await session_store.close()
 
     app.on_startup.append(start)
     app.on_cleanup.append(stop)
@@ -256,8 +255,8 @@ def reload_config(app: web.Application, *, no_key: bool, serve_widevine: bool, s
         fresh = Config.from_yaml(config_module.config_path)
         serve = fresh.serve
         api_secret = _prepare_serve(serve, no_key, fresh)
-    except Exception as e:
-        log.error(f"Config reload rejected, keeping the running config: {e}")
+    except (Exception, SystemExit) as e:
+        log.error(f"Config reload rejected, keeping the running config: {str(e).removeprefix('ERROR: ')}")
         return False
 
     changed = [k for k in RESTART_KEYS if serve.get(k) != config.serve.get(k)]

@@ -11,14 +11,13 @@ import json
 from types import SimpleNamespace
 from uuid import UUID
 
-import pyplayready.system.pssh as pr_pssh_mod
 import pytest
 
 import unshackle.core.cdm as cdm_mod
 import unshackle.core.cdm.detect as detect_mod
 import unshackle.core.drm as drm_mod
 from tests.remote.sessions import session_entry
-from unshackle.core.api import handlers
+from unshackle.core.api import handlers, server_keys
 
 pytestmark = pytest.mark.unit
 
@@ -27,17 +26,16 @@ KID_B = UUID("43de497c6d1945f49acc2951696ec628")
 KID_C = UUID("75982fac2cd8412a990a59c0ef2d4bb1")
 
 
-class _FakePRPSSH:
-    def __init__(self, data):
-        self.data = data
-
-
 class _FakePlayReady:
     def __init__(self, pssh=None, pssh_b64=None, kid=None, **kwargs):
         self.kids = [kid] if kid else [KID_A]
         self.content_keys: dict = {}
         self.pssh_b64 = pssh_b64
         self.data = {"pssh_b64": pssh_b64} if pssh_b64 else {}
+
+    @classmethod
+    def from_pssh_b64(cls, pssh_b64, kid=None):
+        return cls(pssh_b64=pssh_b64, kid=kid)
 
     def absorb(self, *others):
         for other in others:
@@ -53,15 +51,15 @@ class _FakePlayReady:
 
 @pytest.fixture
 def env(monkeypatch):
-    monkeypatch.setattr(pr_pssh_mod, "PSSH", _FakePRPSSH)
     monkeypatch.setattr(drm_mod, "PlayReady", _FakePlayReady)
     monkeypatch.setitem(cdm_mod.__dict__, "load_cdm", lambda *a, **k: object())
     monkeypatch.setattr(detect_mod, "is_playready_cdm", lambda cdm: True)
     monkeypatch.setattr(handlers, "ensure_track_drm", lambda track, session=None, init_data=None: None)
-    monkeypatch.setattr(handlers, "resolve_device_name", lambda *a, **k: "dev")
-    monkeypatch.setattr(handlers, "check_vaults", lambda kids, name, **_: None)
-    monkeypatch.setattr(handlers, "cache_to_vaults", lambda keys, name, **_: None)
-    monkeypatch.setattr(handlers, "find_title_for_track", lambda tid, session: SimpleNamespace())
+    monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None: None)
+    monkeypatch.setattr(server_keys, "resolve_device_name", lambda *a, **k: "dev")
+    monkeypatch.setattr(server_keys, "check_vaults", lambda kids, name, **_: None)
+    monkeypatch.setattr(server_keys, "cache_to_vaults", lambda keys, name, **_: None)
+    monkeypatch.setattr(server_keys, "find_title_for_track", lambda tid, session: SimpleNamespace())
     monkeypatch.setattr(handlers.config, "serve", {"users": {}}, raising=False)
 
 
@@ -110,9 +108,9 @@ async def test_batch_cache_does_not_starve_second_track(env, monkeypatch):
         return session
 
     monkeypatch.setattr(handlers, "get_validated_session", fake_get_session)
-    monkeypatch.setattr(handlers, "detect_cdm_type_for_service", lambda tag, cfg: "playready")
-    monkeypatch.setattr(handlers, "drm_preference_name", lambda track: None)
-    monkeypatch.setattr(handlers, "fetch_init_segment", lambda track, sess: None)
+    monkeypatch.setattr(server_keys, "detect_cdm_type_for_service", lambda tag, cfg: "playready")
+    monkeypatch.setattr(server_keys, "drm_preference_name", lambda track: None)
+    monkeypatch.setattr(server_keys, "fetch_init_segment", lambda track, sess: None)
 
     resp = await handlers.session_license_handler(
         {"mode": "server_cdm", "track_ids": ["vid", "aud"], "drm_type": "playready"},
@@ -135,10 +133,10 @@ async def test_no_pssh_tells_the_client_why(env, monkeypatch):
         return session
 
     monkeypatch.setattr(handlers, "get_validated_session", fake_get_session)
-    monkeypatch.setattr(handlers, "detect_cdm_type_for_service", lambda tag, cfg: "playready")
-    monkeypatch.setattr(handlers, "drm_preference_name", lambda track: None)
-    monkeypatch.setattr(handlers, "fetch_init_segment", lambda track, sess: None)
-    monkeypatch.setattr(handlers, "track_pssh", lambda track, drm: None)
+    monkeypatch.setattr(server_keys, "detect_cdm_type_for_service", lambda tag, cfg: "playready")
+    monkeypatch.setattr(server_keys, "drm_preference_name", lambda track: None)
+    monkeypatch.setattr(server_keys, "fetch_init_segment", lambda track, sess: None)
+    monkeypatch.setattr(server_keys, "track_pssh", lambda track, drm: None)
 
     await handlers.session_license_handler(
         {"mode": "server_cdm", "track_ids": ["vid"], "drm_type": "playready"}, "sess", None

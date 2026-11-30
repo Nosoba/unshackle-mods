@@ -163,7 +163,7 @@ is the [REST API](../../dev/rest-api/index.md) section. These are the config key
 | `services` | list | *(unset)* | Global service allowlist. Omit to allow all. |
 | `remote_only` | bool | `false` | Expose only the remote service session endpoints (health, services, search, session) and disable the rest of the REST API. |
 | `dashboard` | dict | *(unset)* | Developer dashboard: `key` is the API key for the read-only `/api/dashboard/` endpoints (status, remote sessions, remote session logs, jobs, keys, services, health, logs, SSE events). Unset leaves those routes unregistered, and a reload that removes the key makes them answer `404`. See [dashboard endpoints](../../dev/rest-api/dashboard.md). |
-| `session_ttl` | int (s) | `300` | Seconds a remote session can stay idle before it expires. A remote client sends keep-alive requests to its remote session during a download, so the remote session does not expire during a long download. |
+| `session_ttl` | int (s) | `300` | Seconds a remote session can stay idle before it expires. A remote client sends keep-alive requests to its remote session during a download, so the remote session does not expire during a long download. A remote session that still logs in can stay idle for the larger of this value and 600 seconds. |
 | `max_sessions` | int or null | `100` | Maximum concurrent remote sessions; at the cap the server evicts the oldest remote session of the API key that holds the most. Set it to `null` or `0` for no limit, which is also what `/api/dashboard/status` then reports, so a dashboard can tell "no cap" from a cap that happens to sit at the default. |
 | `history_limit` | int | `100` | How many finished jobs to retain in history. |
 | `compression_level` | int | `1` | gzip level for responses. |
@@ -188,12 +188,14 @@ list.
     the whole file again, globs the device directories again, and swaps in the new `users`,
     `tiers`, `services` and device lists in one step. Open CDM sessions and remote sessions
     continue; an API key you removed gets `401` on its next request. A file that does not parse
-    or validate keeps the running settings and logs the reason. A change to `remote_only`,
-    `services_refresh_interval`, the first PlayReady device, a `dashboard.key` on a server that
-    started without one, or any command-line flag needs a restart, and the log says so. A reload
-    that removes `dashboard.key` closes the dashboard: its routes answer `404` and an open
-    `/api/dashboard/events` connection ends. A new `global_speed_limit` applies to jobs that start after the
-    reload; running jobs keep their share. Windows has no `SIGHUP`: restart the server there.
+    or validate keeps the running settings and logs the reason. Each download job starts in a
+    new process that reads the file on disk, so a job fails until you correct a rejected file.
+
+    A change to `remote_only`, `services_refresh_interval`, the first PlayReady device, a
+    `dashboard.key` on a server that started without one, or any command-line flag needs a
+    restart, and the log says so. A reload that removes `dashboard.key` closes the dashboard: its
+    routes answer `404` and an open `/api/dashboard/events` connection ends. A new
+    `global_speed_limit` applies to jobs that start after the reload; running jobs keep their share. Windows has no `SIGHUP`: restart the server there.
 
 `server_cdm` decides whether the server runs the CDM licensing for that API key. Set it to
 `true` to enable every service, or to a list of service tags to enable only those. It is `false`
@@ -213,8 +215,10 @@ server-identity flag, keeps the server CDM.
 Set it to a height in pixels for every service, or to a map of service tag to height with an
 optional `default` entry. A service the map does not name or sets to `null` gets the `default`, and
 with no `default` it has no limit. The server compares the limit with the lowest `-q` that selects
-the track: the track height, or the 16:9 height from the width when that is lower. The server reads
-the remote client's `-q` when the remote session starts:
+the track, by the rule of `dl -q`: the track height, the 16:9 height from the width, or the standard
+resolution of a padded or cropped encode (the nearest standard height within 10%). Thus the server
+never refuses a track that `-q` at the limit selects: a padded `2048x1088` track passes a `1080`
+limit. The server reads the remote client's `-q` when the remote session starts:
 
 - With no `-q`, or a `-q` at or below the limit, the server CDM licenses the remote session. The server
   refuses a live licence for a video track taller than the limit, and the client licenses that
@@ -360,10 +364,14 @@ pick a proxy for the client's region and for a service geofence. The client repo
 region; a client that reports none is not blocked.
 
 Without `server_proxy`, the server refuses a proxy URI whose host is not a public address:
-loopback, private, link-local and other special-purpose addresses, and `localhost`. This also
-applies to a server on a LAN, so a client proxy on that LAN needs `server_proxy` or an admin key.
-The server checks the proxy values the job uses, including a `proxy` default from the server's
-own config.
+loopback, private, link-local and other special-purpose addresses, and `localhost`. It also
+refuses a host name that does not resolve. This also applies to a server on a LAN, so a client
+proxy on that LAN needs `server_proxy` or an admin key. The server checks the proxy values the
+job uses, including a `proxy` default from the server's own config, when you submit the job and
+again when the job starts. A job whose proxy host does not resolve at that time fails with
+`INVALID_PROXY`; submit it again. The checks read the DNS answer at that time only, so a host
+name that a client controls can still answer another address when the server connects. Give
+`server_proxy` only to API keys you trust with your network.
 
 ```yaml
 serve:

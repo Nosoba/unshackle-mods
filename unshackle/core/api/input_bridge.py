@@ -21,8 +21,7 @@ from unshackle.core.remote_protocol import APIErrorCode, AuthStatus, coded
 if TYPE_CHECKING:
     from unshackle.core.api.session_channel import SessionChannel
 
-# Seconds the server waits for a remote client to answer an input prompt before
-# giving up; also the TTL SessionStore grants AUTHENTICATING sessions.
+# Seconds the server waits for a remote client to answer an input prompt before giving up.
 AUTH_INPUT_TIMEOUT = 600.0
 CDM_CALL_TIMEOUT = 60.0
 # A listening client polls every few seconds, so a CDM call nobody fetches in this time has no client behind it.
@@ -277,7 +276,7 @@ class InputBridge:
 class StatelessInputBridge(InputBridge):
     """Reject prompts and OTP issuance on requests with no input-response channel."""
 
-    def request_input(self, prompt: str, timeout: float = AUTH_INPUT_TIMEOUT) -> str:
+    def request_input(self, prompt: str, timeout: float = AUTH_INPUT_TIMEOUT, qr: str | None = None) -> str:
         self.ensure_input_supported()
         raise RuntimeError(NO_USER_MESSAGE)  # pragma: no cover - ensure_input_supported always raises
 

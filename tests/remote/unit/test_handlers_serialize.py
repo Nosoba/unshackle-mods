@@ -11,12 +11,12 @@ from langcodes import Language
 from tests.admission import refusal
 from unshackle.core.api.errors import APIError
 from unshackle.core.api.handlers import (
-    drm_preference_name,
     listed_titles,
     sanitize_log,
     search_handler,
     validate_service,
 )
+from unshackle.core.api.server_keys import drm_preference_name
 from unshackle.core.config import config
 from unshackle.core.remote_protocol import APIErrorCode
 from unshackle.core.titles.episode import Episode
@@ -102,7 +102,7 @@ def test_sanitize_log(raw, expected: str) -> None:
 
 def test_serialize_title_movie() -> None:
     movie = Movie(id_="movie-0001", service=_FakeSvc, name="Title X", year=2024, language=Language.get("en"))
-    d = serialize_title(movie)
+    d = serialize_title(movie, None)
     assert d["type"] == "movie"
     assert d["name"] == "Title X"
     assert d["year"] == 2024
@@ -121,7 +121,7 @@ def test_serialize_title_episode_named() -> None:
         year=2024,
         language=Language.get("en"),
     )
-    d = serialize_title(ep)
+    d = serialize_title(ep, None)
     assert d["type"] == "episode"
     assert d["series_title"] == "My Show"
     assert d["season"] == 2
@@ -140,7 +140,7 @@ def test_serialize_title_episode_unnamed_falls_back_to_number() -> None:
         year=None,
         language=Language.get("en"),
     )
-    d = serialize_title(ep)
+    d = serialize_title(ep, None)
     assert d["name"] == "Episode 05"
 
 
@@ -365,17 +365,3 @@ async def test_search_unknown_service_raises_invalid_service() -> None:
     with pytest.raises(APIError) as exc:
         await search_handler({"service": "NOPE_THIS_IS_NOT_REAL_", "query": "x"}, None)
     assert exc.value.error_code == APIErrorCode.INVALID_SERVICE
-
-
-def test_resolve_vcodec_rejects_junk_as_invalid_input() -> None:
-    """Session routes skip the download job admission, so a bad codec must be a 400, not a 500."""
-    from unshackle.core.api.handlers import resolve_vcodec
-    from unshackle.core.remote_protocol import APIErrorCode
-    from unshackle.core.tracks import Video
-
-    assert resolve_vcodec(["H265"]) == [Video.Codec.HEVC]
-    assert resolve_vcodec(None) is None
-    for junk in ("XVID", 5, [5]):
-        with pytest.raises(APIError) as exc:
-            resolve_vcodec(junk)
-        assert exc.value.error_code == APIErrorCode.INVALID_INPUT

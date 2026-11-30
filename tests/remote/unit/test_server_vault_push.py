@@ -20,7 +20,7 @@ from tests.core.key_resolver import key_table, resolver
 from tests.remote.key_source import remote_keys
 from tests.remote.sessions import session_entry
 from unshackle.core import remote_channel
-from unshackle.core.api import handlers
+from unshackle.core.api import handlers, server_keys
 from unshackle.core.cdm.detect import cdm_type_stub
 from unshackle.core.config import config
 from unshackle.core.drm import Widevine, key_resolution
@@ -204,8 +204,9 @@ def server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
 
     monkeypatch.setattr(handlers, "get_validated_session", validated)
     monkeypatch.setattr(handlers, "require_authenticated", lambda session: None)
-    monkeypatch.setattr(handlers, "load_server_vaults", lambda name: vaults)
+    monkeypatch.setattr(server_keys, "load_server_vaults", lambda name: vaults)
     monkeypatch.setattr(handlers, "ensure_track_drm", ensure)
+    monkeypatch.setattr(server_keys, "ensure_track_drm", ensure)
     return SimpleNamespace(local=local, remote=remote, ensured=ensured)
 
 
@@ -301,7 +302,7 @@ def test_cdm_only_declines_the_server_cdm_and_its_vault(monkeypatch, tmp_path) -
     try:
         svc.authenticate()
         assert svc.posts[0]["server_cdm"] is False
-        assert (svc.key_arrival, svc._server_vault) == (KeyArrival.CALLBACK, False)
+        assert (svc.key_arrival, svc.licensing.vault_first) == (KeyArrival.CALLBACK, False)
         svc.resolve_server_keys(SimpleNamespace(tracks=SimpleNamespace(videos=["v"], audio=[])))
         assert len(svc.posts) == 1
     finally:

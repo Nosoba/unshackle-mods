@@ -12,7 +12,7 @@ import threading
 import time
 import traceback
 from collections import OrderedDict, deque
-from collections.abc import Callable, Generator, MutableMapping
+from collections.abc import Callable, Collection, Generator, MutableMapping
 from concurrent.futures import FIRST_COMPLETED, wait
 from concurrent.futures.thread import ThreadPoolExecutor
 from copy import copy
@@ -33,6 +33,7 @@ from rich import filesize
 
 from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_CANCELLED, DownloadCancelled
+from unshackle.core.remote_protocol import APIErrorCode, coded
 from unshackle.core.utilities import get_debug_logger, get_extension, log_event
 from unshackle.core.utils import run_proxy
 
@@ -1205,6 +1206,8 @@ def download(
                 # so the caller fails fast instead of hitting a missing segment at merge time
                 if not cancelled:
                     exc.add_note(f"{GAVE_UP_NOTE} {failures} failed attempts over {_time() - started:.0f}s")
+                    if disk_error:
+                        coded(exc, APIErrorCode.DOWNLOAD_ERROR)
                     raise
                 return
             if not part_mode:
@@ -1358,8 +1361,8 @@ def mp_worker(queue: Any, kwargs: dict[str, Any]) -> None:
     """Child entry point (top-level so ``spawn`` can pickle it).
 
     Rebuilds the HTTP session, iterates ``requests()`` for its url slice, and relays every event
-    over the shared queue. Errors travel as a ``__mp_error__`` sentinel. This child always sends a
-    ``__mp_done__`` sentinel last, so the parent knows that this child is complete.
+    over the shared queue. Errors travel as a ``__mp_error__`` sentinel with the notes and API error code of the
+    error. This child always sends a ``__mp_done__`` sentinel last, so the parent knows that this child is complete.
     """
     try:
         # spawn re-imports this module, dropping any timing constants the bench patched in
@@ -1384,6 +1387,9 @@ def mp_worker(queue: Any, kwargs: dict[str, Any]) -> None:
                 "__mp_error__": " ".join(f"{type(exc).__name__}: {exc}".split()),
                 "__mp_traceback__": traceback.format_exc(),
                 "__mp_notes__": [str(note) for note in getattr(exc, "__notes__", ())],
+                "__mp_error_code__": code
+                if isinstance(code := getattr(exc, "error_code", None), APIErrorCode)
+                else None,
             }
         )
     finally:
@@ -1402,6 +1408,7 @@ def download_multiprocess(
     spec: dict[str, Any],
     processes: int,
     debug_logger: Any,
+    skip: Collection[int] = frozenset(),
 ) -> Generator[dict[str, Any], None, None]:
     """Fan segments across spawned children, each running ``requests()`` on a strided slice.
 
@@ -1455,6 +1462,7 @@ def download_multiprocess(
             processes=1,
             index_offset=offset,
             index_stride=processes,
+            skip=skip,
             _session_spec=spec,
         )
         p = mp_ctx.Process(target=mp_worker, args=(queue, child_kwargs), daemon=True)
@@ -1462,6 +1470,9 @@ def download_multiprocess(
         procs.append(p)
 
     yield dict(total=n)
+    # the parent drops the advance events of the children, so it counts the skipped files itself
+    if skipped := sum(0 <= index < n for index in skip):
+        yield dict(advance=skipped)
 
     total_bytes = 0
     start_time = time.time()
@@ -1505,6 +1516,8 @@ def download_multiprocess(
                     child_error = RuntimeError(f"segment download child failed: {event['__mp_error__']}")
                     for note in event.get("__mp_notes__", ()):
                         child_error.add_note(note)
+                    if code := event.get("__mp_error_code__"):
+                        coded(child_error, code)
                     raise child_error
                 if "total" in event:
                     continue
@@ -1557,6 +1570,7 @@ def requests(
     processes: int = 1,
     index_offset: int = 0,
     index_stride: int = 1,
+    skip: Collection[int] = frozenset(),
 ) -> Generator[dict[str, Any], None, None]:
     """
     Download files with optimized I/O and adaptive chunk sizing.
@@ -1615,6 +1629,8 @@ def requests(
         index_stride: Multiplies each url's enumerate index before ``index_offset`` is
             added, mapping a strided slice (``urls[k::stride]``) back to global indices.
             Internal: set by the multiprocess path, leave at 1 otherwise.
+        skip: The indices of the files an earlier step already holds in another form. This function makes
+            no request for them and counts them as done in one {advance: n}, never as file_downloaded.
     """
     if not urls:
         raise ValueError("urls must be provided and not empty")
@@ -1685,6 +1701,7 @@ def requests(
                 spec=spec,
                 processes=processes,
                 debug_logger=debug_logger,
+                skip=skip,
             )
             if DOWNLOAD_CANCELLED.is_set():
                 raise DownloadCancelled()
@@ -1700,9 +1717,11 @@ def requests(
     # only resolve each URL's extension when the template actually references {ext};
     # DASH/ISM use "{i}.mp4" (no ext), so this skips a urlparse per segment for them
     needs_ext = any(name == "ext" for _, name, _, _ in Formatter().parse(filename))
+    given = len(urls)
     urls = [
         dict(save_path=save_path, **url) if isinstance(url, dict) else dict(url=url, save_path=save_path)
         for i, url in enumerate(urls)
+        if i * index_stride + index_offset not in skip
         for save_path in [
             output_dir
             / filename.format(
@@ -1713,6 +1732,10 @@ def requests(
     ]
     # once per batch; download() skips it for segments
     output_dir.mkdir(parents=True, exist_ok=True)
+    if given > len(urls):
+        yield dict(advance=given - len(urls))
+        if not urls:
+            return
 
     # Provided sessions may be shared across tracks: don't mutate or remount them. Remounting
     # drops the service's 429/5xx Retry config and races get_adapter() in other track threads.
@@ -1749,9 +1772,9 @@ def requests(
             },
         )
 
-    segmented_batch = len(urls) > 1
+    segmented_batch = given > 1
 
-    if len(urls) == 1:
+    if given == 1:
         url_item = urls[0]
         try:
             ranged_used = False

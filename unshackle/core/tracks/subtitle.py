@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import logging
 import re
-import subprocess
-import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from enum import Enum
@@ -24,10 +22,11 @@ from subtitle_filter import Subtitles
 
 from unshackle.core import binaries
 from unshackle.core.config import config
+from unshackle.core.drm.cbcs import SampleDecrypter
 from unshackle.core.session import AnySession
 from unshackle.core.tracks.track import Track
 from unshackle.core.utilities import PYMP4_LOCK, try_ensure_utf8, with_script
-from unshackle.core.utils.subprocess import log_tool_run
+from unshackle.core.utils.subprocess import run_tool
 from unshackle.core.utils.webvtt import merge_segmented_webvtt, rebase_webvtt
 
 if TYPE_CHECKING:
@@ -246,6 +245,8 @@ class Subtitle(Track):
         proxy_download: str | None = None,
         adaptive_workers: bool = False,
         download_processes: int = 1,
+        on_segments: Callable[[Track, list[Any]], None] | None = None,
+        sample_decrypter: Callable[[int], bytes | SampleDecrypter] | None = None,
     ) -> None:
         super().download(
             session,
@@ -257,6 +258,8 @@ class Subtitle(Track):
             proxy_download=proxy_download,
             adaptive_workers=adaptive_workers,
             download_processes=download_processes,
+            on_segments=on_segments,
+            sample_decrypter=sample_decrypter,
         )
         if not self.path:
             return
@@ -1202,20 +1205,12 @@ class Subtitle(Track):
 
             assert self.codec is not None
             output_format = SUBTITLE_EDIT_FORMATS.get(self.codec, self.codec.name.lower())
-            se_start = time.monotonic()
-            subprocess.run(
+            run_tool(
+                "SubtitleEdit",
                 subtitleedit_args(
                     binaries.SubtitleEdit, self.path, output_format, output_folder=self.path.parent, remove_hi=True
                 ),
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            log_tool_run(
                 "SubtitleEdit strip SDH",
-                "SubtitleEdit",
-                0,
-                duration_ms=round((time.monotonic() - se_start) * 1000, 1),
                 format=output_format,
             )
         else:
@@ -1267,20 +1262,12 @@ class Subtitle(Track):
         assert self.codec is not None
         output_format = SUBTITLE_EDIT_FORMATS.get(self.codec, self.codec.name.lower())
 
-        se_start = time.monotonic()
-        subprocess.run(
+        run_tool(
+            "SubtitleEdit",
             subtitleedit_args(
                 binaries.SubtitleEdit, self.path, output_format, output_folder=self.path.parent, reverse_rtl=True
             ),
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        log_tool_run(
             "SubtitleEdit reverse RTL",
-            "SubtitleEdit",
-            0,
-            duration_ms=round((time.monotonic() - se_start) * 1000, 1),
             format=output_format,
         )
 

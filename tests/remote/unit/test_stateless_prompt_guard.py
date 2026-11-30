@@ -98,7 +98,7 @@ def services(monkeypatch):
 
 def run_stateless(operation):
     if operation == "list":
-        return handlers.setup_list_service({}, "FAKE", None, "t")
+        return handlers.launch_served(handlers.LIST, {}, "FAKE", "t", None, request_cache=handlers.RequestCache()).service
     return handlers.run_service_search({}, "FAKE", "query")
 
 
@@ -107,7 +107,7 @@ def test_guard_rejects_without_waiting_or_exposing_prompt(monkeypatch, no_termin
     monkeypatch.setattr(InputBridge, "request_input", no_terminal)
 
     with pytest.raises(APIError, match="Start a download job or remote session") as raised:
-        bridge.request_input("Private account information", timeout=600)
+        bridge.request_input("Private account information", timeout=600, qr="Private account information")
 
     error = raised.value
     assert error.error_code is APIErrorCode.AUTH_FAILED

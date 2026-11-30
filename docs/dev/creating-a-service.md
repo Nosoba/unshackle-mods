@@ -103,6 +103,7 @@ Declared at class level to configure framework behaviour:
 | `ANONYMOUS_SEARCH` | `bool` | Set `True` when `search()` needs no login and no state from `authenticate()`. A search then skips the cookie load, `authenticate()` and the cookie save. Default `False`. |
 | `NO_SUBTITLES` | `bool` | Set `True` on a service with no subtitle tracks to skip subtitle handling entirely. Default `False`. |
 | `ANIME` | `bool` | Set `True` when the catalogue is anime, so metadata lookups prefer AniList. A title's own `anime` flag overrides it. |
+| `METADATA_PROVIDER` | `Optional[str]` | Set it, such as to `"tmdb"`, when an index keeps your catalogue's titles only in a form your service does not use (romanized, for one), and another provider finds them by the name your service gives. Lookups try that provider first. It only reorders `metadata_providers` and never adds a provider the user left out. A title's own `metadata_provider` overrides it. |
 | `DAILY` | `bool` | Set `True` when the catalogue is daily/date-based (talk shows, news, sports), so unshackle names episodes by air date. A title's own `daily` flag overrides it. |
 
 `GEOFENCE` drives an automatic proxy: on startup, if you did not pass an
@@ -687,7 +688,8 @@ See the [DRM & CDM reference](../guide/drm-and-cdm.md) for the full picture.
 
 Override any of these to react to pipeline stages (all no-ops by default):
 `on_segment_downloaded`, `on_track_downloaded`, `on_track_decrypted`,
-`on_track_repacked`, `on_track_multiplex`. Also override `search()` to yield
+`on_track_repacked`, `on_track_multiplex`. `on_track_downloaded` runs once per track, after
+unshackle decrypted the track and after `on_track_decrypted`. Also override `search()` to yield
 `SearchResult` objects for `unshackle search`.
 
 !!! warning "Set `ANONYMOUS_SEARCH` only for a search that needs no account"

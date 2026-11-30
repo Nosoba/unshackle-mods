@@ -39,16 +39,17 @@ from unshackle.core.events import events
 from unshackle.core.manifests.dash import PeriodRebase, mdhd_timescale, missing_language, rebase_webvtt_files
 from unshackle.core.manifests.segment_pipeline import (
     append_segment,
+    check_decrypted,
     check_merged,
-    decrypt_output,
+    complete_track,
     fetch_segments,
     license_drm,
     licensing,
-    remove_segment_dir,
 )
 from unshackle.core.session import RnetResponse, RnetSession, unrecorded, utf8_text
-from unshackle.core.tracks import Audio, DownloadContext, Subtitle, Tracks, Video, resume
-from unshackle.core.tracks.track import DRM_PREFERENCE_TYPES, Track, assert_fragments_decrypted
+from unshackle.core.tracks import Audio, DownloadContext, Subtitle, Tracks, Video
+from unshackle.core.tracks.segment_store import DownloadMode, SegmentStore
+from unshackle.core.tracks.track import DRM_PREFERENCE_TYPES, Track
 from unshackle.core.utilities import get_extension, is_close_match, log_event, try_ensure_utf8
 from unshackle.core.utils import run_proxy
 from unshackle.core.utils.redact import safe_display_url
@@ -227,6 +228,7 @@ class HLS:
                     }
                 )
         tracks = Tracks()
+        skipped = 0
 
         supplemental_codecs = self.supplemental_codecs_by_uri()
 
@@ -236,12 +238,22 @@ class HLS:
         ]
         for playlist, video_layout in zip(self.manifest.playlists, video_layouts, strict=False):
             video_codec: Video.Codec | None = None
+            audio_codec: Audio.Codec | None = None
             primary_track_type: type[Audio] | type[Video]
             try:
                 # TODO: Any better way to figure out the primary track type?
                 if playlist.stream_info.codecs:
                     video_codec = Video.Codec.from_codecs(playlist.stream_info.codecs)
             except ValueError:
+                with suppress(ValueError):
+                    audio_codec = Audio.Codec.from_codecs(playlist.stream_info.codecs)
+                if audio_codec is None or playlist.stream_info.resolution:
+                    logging.getLogger("HLS").warning(
+                        f"Skipped HLS variant '{safe_display_url(playlist.uri)}': "
+                        f"unsupported codec '{playlist.stream_info.codecs}'"
+                    )
+                    skipped += 1
+                    continue
                 primary_track_type = Audio
             else:
                 primary_track_type = Video
@@ -267,11 +279,7 @@ class HLS:
                 primary_track_type(
                     id_=hex(crc32(str(playlist).encode()))[2:],
                     url=urljoin(playlist.base_uri, playlist.uri),
-                    codec=(
-                        cast(Any, primary_track_type.Codec.from_codecs(playlist.stream_info.codecs))
-                        if playlist.stream_info.codecs
-                        else None
-                    ),
+                    codec=cast(Any, video_codec or audio_codec),
                     language=language,  # HLS manifests do not seem to have language info
                     is_original_lang=True,  # TODO: All we can do is assume Yes
                     bitrate=playlist.stream_info.average_bandwidth or playlist.stream_info.bandwidth,
@@ -378,6 +386,9 @@ class HLS:
             # best-effort probe over network + ffprobe; the track stays usable without it
             except Exception as e:
                 logging.getLogger("HLS").debug(f"TS probe failed for {video.url}: {e!r}")
+
+        if skipped and not tracks:
+            raise ValueError(f"No HLS variant has a supported codec: {skipped} skipped")
 
         if self.url:
             tracks.manifest_url = self.url
@@ -827,6 +838,10 @@ class HLS:
             del content[track.sample_slice(starts, window=config.sample)]
             unwanted_segments += content
 
+        wanted_segments = [seg for seg in master.segments if seg not in unwanted_segments]
+        if ctx.on_segments:
+            ctx.on_segments(track, wanted_segments)
+
         # Get session DRM as fallback but prefer media playlist keys for accurate KID matching
         if track.drm:
             session_drm = track.get_drm_for_cdm(cdm)
@@ -887,8 +902,6 @@ class HLS:
 
         # Downloaded segment files are named by post-filter index; map that back to the wanted
         # segment so the IV uses the absolute media sequence number, not the download index.
-        wanted_segments = [seg for seg in master.segments if seg not in unwanted_segments]
-
         single_init = HLS.single_init_no_rotation(wanted_segments, initial_drm_key, cdm, track.drm_preference)
         use_segment_decrypt = (
             isinstance(session_drm, (Widevine, PlayReady)) and can_use(session_drm, config.decryption) and single_init
@@ -930,26 +943,32 @@ class HLS:
 
         segment_save_dir = save_dir / "segments"
 
-        # no resume for AES-128/ClearKey: in-place decryption at merge time makes numbered files ambiguous
-        # per-segment decryption rewrites each segment in place, so a segment kept from an
-        # earlier run would either be decrypted twice or never at all
-        resumable_drm = (
-            not use_segment_decrypt
-            and not use_rolling_merge
-            and (session_drm is None or isinstance(session_drm, (Widevine, PlayReady)))
-            and not any(key and key.method == "AES-128" for key in (master.keys or []))
-        )
-        # media_sequence feeds AES IVs; total_segments pins the OnSegmentFilter verdict (shifts every index)
-        digest = resume.fingerprint(
+        map_data: tuple[m3u8.model.InitializationSection, bytes] | None = None
+        if use_segment_decrypt or use_rolling_merge:
+            init_section = wanted_segments[0].init_section
+            init_content, _ = HLS.fetch_init_section(session, init_section, 0)
+            map_data = (init_section, init_content)
+            use_segment_decrypt = use_segment_decrypt and can_use(session_drm, config.decryption, init_content)
+
+        segment_decrypter: SegmentDecrypter | None = None
+        if use_segment_decrypt:
+            assert isinstance(session_drm, (Widevine, PlayReady, ClearKeyCENC))
+            segment_decrypter = SegmentDecrypter(session_drm, init_content, save_dir.parent, ctx.max_workers)
+
+        store = SegmentStore(track, save_dir)
+        store.open(
             track.url,
             [(url["url"], url["headers"].get("Range")) for url in urls],
+            # media_sequence feeds AES IVs; total_segments pins the OnSegmentFilter verdict (shifts every index)
             extra=[str(getattr(master, "media_sequence", None) or 0), str(total_segments)],
+            mode=DownloadMode(
+                segment_keys=segment_decrypter.track_keys if segment_decrypter else (),
+                rolling_merge=use_rolling_merge,
+                drm=session_drm,
+                aes128=any(key and key.method == "AES-128" for key in (master.keys or [])),
+            ),
         )
-        if not (config.continue_downloads and resumable_drm and resume.reusable(save_dir, digest)):
-            shutil.rmtree(save_dir, ignore_errors=True)
-        segment_save_dir.mkdir(parents=True, exist_ok=True)
-        if config.continue_downloads and resumable_drm:
-            resume.write_sidecar(save_dir, digest)
+        segment_save_dir.mkdir(exist_ok=True)
 
         log_event(
             "manifest_hls_download_start",
@@ -965,17 +984,6 @@ class HLS:
             },
         )
 
-        map_data: tuple[m3u8.model.InitializationSection, bytes] | None = None
-        segment_decrypter: SegmentDecrypter | None = None
-        if use_segment_decrypt or use_rolling_merge:
-            init_section = wanted_segments[0].init_section
-            init_content, _ = HLS.fetch_init_section(session, init_section, 0)
-            map_data = (init_section, init_content)
-            use_segment_decrypt = use_segment_decrypt and can_use(session_drm, config.decryption, init_content)
-        if use_segment_decrypt:
-            assert isinstance(session_drm, (Widevine, PlayReady, ClearKeyCENC))
-            segment_decrypter = SegmentDecrypter(session_drm, init_content, save_dir.parent, ctx.max_workers)
-
         merger, decrypted_init = fetch_segments(
             track,
             ctx,
@@ -984,20 +992,17 @@ class HLS:
             urls,
             segment_save_dir,
             f"{{i:0{len(str(len(urls)))}}}{{ext}}",
+            store,
             rolling=use_rolling_merge,
             init=map_data[1] if map_data else None,
             decrypter=segment_decrypter,
         )
 
-        for control_file in segment_save_dir.glob("*.!dev"):
-            control_file.unlink(missing_ok=True)
-
-        # merge mutates segment files in place from here on; withdraw the reuse proof
-        resume.clear_sidecar(save_dir)
+        store.merging()
 
         if merger:
             check_merged(merger, total_segments, track, ctx, "HLS")
-            remove_segment_dir(save_dir)
+            store.complete()
             log_event(
                 "manifest_hls_download_complete",
                 level="DEBUG",
@@ -1011,11 +1016,7 @@ class HLS:
                     "downloader": "requests",
                 },
             )
-            if session_drm:
-                decrypt_output(track, ctx, session_drm, decrypt=not segment_decrypter)
-            progress(downloaded="Downloaded", completed=100, total=100)
-            track.path = save_path
-            events.emit(events.Types.TRACK_DOWNLOADED, track=track)
+            complete_track(track, ctx, session_drm, decrypt=not segment_decrypter)
             return
 
         progress(total=total_segments, completed=0, downloaded="Merging")
@@ -1040,6 +1041,7 @@ class HLS:
                 delete: Delete each source file after this function merges it.
                 include_map_data: Whether to include the init map data.
             """
+            store.rewriting()
             prepend = include_map_data and map_data and map_data[1]
             if len(via) == 1 and not prepend and delete:
                 try:
@@ -1109,12 +1111,13 @@ class HLS:
                     map_data = (map_data[0], decrypted_init)
                 merge(to=merged_path, via=files, delete=True, include_map_data=True)
                 decrypt_track(drm, merged_path, license_widevine, decrypt=not segment_decrypter, track=track)
-                assert_fragments_decrypted(merged_path)
+                check_decrypted(track, merged_path, drm)
                 merged_path.rename(decrypted_path)
             else:
                 # AES segments must be decrypted individually before merging: each segment
                 # likely carries its own 16-byte padding
                 key_obj = encryption_data[0]
+                store.rewriting()
                 # AES-128 with no explicit IV: each segment's IV is its media sequence
                 # number (RFC 8216 §5.2). Without this the engine used a zero IV and the
                 # output decrypted to garbage.
@@ -1181,6 +1184,7 @@ class HLS:
                             .encode("utf8")
                         )
                     if segment_data != original_data:
+                        store.rewriting()
                         segment_file_path.write_bytes(segment_data)
 
                 if segment.discontinuity and i != 0:
@@ -1297,16 +1301,11 @@ class HLS:
                         with suppress(OSError):
                             discontinuity_file.unlink()
 
-        remove_segment_dir(save_dir)
-
-        progress(downloaded="Downloaded", completed=100, total=100)
-
-        track.path = save_path
+        store.complete()
 
         if session_drm:
             track.drm = None
-
-        events.emit(events.Types.TRACK_DOWNLOADED, track=track)
+        complete_track(track, ctx, None)
 
     @staticmethod
     def discontinuity_starts(wanted_segments: list[Any]) -> list[float]:

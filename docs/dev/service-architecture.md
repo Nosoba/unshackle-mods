@@ -68,6 +68,7 @@ Declared at the top of your service class, these are static descriptors:
 | `AUTH_METHODS` | `Optional[tuple[str, ...]]` | Accepted auth methods (`"cookies"` / `"credentials"`). When `None`, the REST `/services` endpoint infers them from `authenticate()`. |
 | `ANONYMOUS_SEARCH` | `bool` | `search()` needs no login and no state from `authenticate()`. A search then skips the cookie load, `authenticate()` and the cookie save. Default `False`. |
 | `ANIME` | `bool` | The catalogue is anime, so metadata lookups prefer AniList. A title's own `anime` flag overrides it. |
+| `METADATA_PROVIDER` | `Optional[str]` | The metadata provider the catalogue resolves through, such as `"tmdb"`. Lookups try it first. It only reorders `metadata_providers` and never adds a provider the user left out. A title's own `metadata_provider` overrides it. |
 | `DAILY` | `bool` | The catalogue is daily/date-based, so unshackle names episodes by air date. A title's own `daily` flag overrides it. |
 
 ### Required methods
@@ -364,6 +365,10 @@ A typical `get_tracks` therefore looks like fetching the manifest text with
     language. For HLS, `to_tracks` uses this fallback directly for the primary track,
     because HLS variants carry no language.
 
+DASH and HLS `to_tracks` skip a Representation or variant whose codec unshackle does not
+know, and log one warning with its codec string. They raise `ValueError` only when they skip at
+least one and no track is left.
+
 ### Segment-filtering hooks
 
 - **HLS**: set `track.OnSegmentFilter(segment)` to drop unwanted segments (ads/bumpers).
@@ -403,7 +408,7 @@ service to talk to the platform's license server. unshackle recognizes seven DRM
 |---|---|---|
 | `Widevine` | Widevine | CDM challenge → license server → content keys (`.wvd` device) |
 | `PlayReady` | PlayReady | CDM challenge (WRM header) → license server → content keys (`.prd` device) |
-| `ClearKeyCENC` | W3C `org.w3.clearkey` over CENC | JSON KID request → JWK set; no CDM |
+| `ClearKeyCENC` | W3C `org.w3.clearkey` or W3C common PSSH over CENC | JSON KID request → JWK set; no CDM |
 | `ClearKey` | HLS AES-128 | content key fetched directly from a URI; no CDM, no challenge |
 | `MonaLisa` | Proprietary WASM DRM | keys extracted locally; no license server |
 | `BlowfishStripe` | Blowfish CBC stripe cipher | the service gives the per-track key; no CDM, no license server |
@@ -444,9 +449,9 @@ process can use. For these, set no `drm` on the track and override two methods:
   full-sample cbcs only, not pattern encryption.
 
 When the download of the track ends, unshackle calls `unshackle.core.drm.cbcs.decrypt_file`, and
-the progress row shows "Decrypting". Your `on_track_downloaded` runs before this and gets the
-encrypted file. `decrypt_file` writes the plaintext back in place and removes the
-protection boxes, so the muxer reads a clear file. In a remote session `get_sample_decrypter`
+the progress row shows "Decrypting". `decrypt_file` writes the plaintext back in place and removes the
+protection boxes, so the muxer reads a clear file. Then your `on_track_decrypted` runs with `drm` set
+to `None`, and after it your `on_track_downloaded` runs and gets the clear file. In a remote session `get_sample_decrypter`
 runs on the server: the client sends the samples through the `samples` route, so a decrypter
 that needs a process on the server also works for a remote client.
 

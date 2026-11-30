@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import contextlib
 import logging
 import uuid
 from collections import Counter, deque
@@ -22,13 +23,16 @@ from unshackle.core.api.input_bridge import AUTH_INPUT_TIMEOUT, InputBridge
 from unshackle.core.api.sanitize import sanitize_log
 from unshackle.core.api.session_channel import SessionChannel, drain_message
 from unshackle.core.config import config
-from unshackle.core.remote_protocol import AuthStatus
+from unshackle.core.remote_protocol import AuthStatus, LicensingMode, Licensor
 from unshackle.core.tracks import Track, Tracks
 
 if TYPE_CHECKING:
     from unshackle.core.api.key_policy import KeyPolicy
 
 log = logging.getLogger("api.session")
+NO_DEVICE = LicensingMode(Licensor.NO_DEVICE)
+
+LOGIN_WAIT = 5.0
 
 DRAIN_WARNING = "This server restarts for an update after the open downloads finish; this download continues"
 
@@ -54,10 +58,7 @@ class SessionEntry:
     owner_key: str | None = None  # X-Secret-Key that owns this session
     cache_tag: str | None = None
     server_account: str | None = None  # profile name when the server lent its own account
-    server_cdm: bool = False  # False: the client's own device licenses this session
-    server_cdm_max_height: int | None = None
-    server_vault: bool = False  # a session the client's device licenses may still take keys from the server vault
-    server_device: bool = False  # its service runs on the server's lent device, so keys come only from a vault
+    licensing: LicensingMode = NO_DEVICE
     client_auth: bool = False  # the login is the client's: it succeeded without a server account
     policy: KeyPolicy | None = field(default=None, repr=False)  # the API key policy the session was created with
     input_bridge: InputBridge | None = None
@@ -126,8 +127,8 @@ class SessionEntry:
             "auth_status": self.auth_status.value,
             "auth_error": self.auth_error,
             "server_account": self.server_account,
-            "server_cdm": self.server_cdm,
-            "server_cdm_max_height": self.server_cdm_max_height,
+            "server_cdm": self.licensing.server_cdm,
+            "server_cdm_max_height": self.licensing.max_height,
             "log_seq": self.log_buffer.last_seq if self.log_buffer else 0,
             "client": self.client,
             **({"actions": list(self.actions)} if include_actions else {}),
@@ -166,6 +167,7 @@ class SessionStore:
         self._sessions: dict[str, SessionEntry] = {}
         self._lock = asyncio.Lock()
         self._cleanup_task: asyncio.Task | None = None
+        self._logins: set[asyncio.Task[None]] = set()
         self.draining = False
 
     @property
@@ -194,10 +196,7 @@ class SessionStore:
         server_account: str | None = None,
         cache_tag: str | None = None,
         policy: KeyPolicy | None = None,
-        server_cdm: bool = False,
-        server_cdm_max_height: int | None = None,
-        server_vault: bool = False,
-        server_device: bool = False,
+        licensing: LicensingMode = NO_DEVICE,
         client_auth: bool = False,
         client: dict[str, Any] | None = None,
         input_bridge: InputBridge | None = None,
@@ -215,11 +214,7 @@ class SessionStore:
                     key=lambda k: (sessions[k].in_use, -held[sessions[k].owner_key], sessions[k].last_accessed),
                 )
                 log.warning(f"Max sessions reached ({max_sessions}), evicting oldest of the busiest key: {oldest_id}")
-                evicted = self._sessions.pop(oldest_id)
-                evicted.end()
-                evicted_tag = evicted.cache_tag
-                _publish("delete", evicted, "evicted")
-                _schedule_pending_reload(evicted.service_tag)
+                evicted_tag = self._retire(sessions[oldest_id], "evicted")
 
             session_id = session_id or str(uuid.uuid4())
             entry = SessionEntry(
@@ -231,10 +226,7 @@ class SessionStore:
                 server_account=server_account,
                 cache_tag=cache_tag,
                 policy=policy,
-                server_cdm=server_cdm,
-                server_cdm_max_height=server_cdm_max_height,
-                server_vault=server_vault,
-                server_device=server_device,
+                licensing=licensing,
                 client_auth=client_auth,
                 client=client or {},
                 input_bridge=input_bridge,
@@ -253,19 +245,15 @@ class SessionStore:
             if entry is None:
                 return None
 
-            expired = False
-            if not entry.in_use and entry.auth_status != AuthStatus.AUTHENTICATING:
-                elapsed = (datetime.now(UTC) - entry.last_accessed).total_seconds()
-                if elapsed > self.ttl:
-                    log.info(f"Session {sanitize_log(session_id)} expired (elapsed={elapsed:.0f}s, ttl={self.ttl}s)")
-                    _publish("delete", self._sessions.pop(session_id), "expired")
-                    entry.end()
-                    _schedule_pending_reload(entry.service_tag)
-                    expired = True
-            if not expired:
+            now = datetime.now(UTC)
+            if not self._expired(entry, now):
                 entry.touch()
                 return entry
-        await self.remove_cache_dirs([entry.cache_tag])
+            elapsed = (now - entry.last_accessed).total_seconds()
+            limit = self._idle_limit(entry)
+            log.info(f"Session {sanitize_log(session_id)} expired (elapsed={elapsed:.0f}s, ttl={limit:.0f}s)")
+            cache_tag = self._retire(entry, "expired")
+        await self.remove_cache_dirs([cache_tag])
         return None
 
     def peek(self, session_id: str) -> SessionEntry | None:
@@ -279,44 +267,50 @@ class SessionStore:
     async def delete(self, session_id: str) -> bool:
         """Delete a remote session. Returns True if it existed."""
         async with self._lock:
-            entry = self._sessions.pop(session_id, None)
+            entry = self._sessions.get(session_id)
             if not entry:
                 return False
-            entry.end()
-            _publish("delete", entry, "closed")
+            cache_tag = self._retire(entry, "closed")
             log.info(f"Deleted session {sanitize_log(session_id)}")
-            _schedule_pending_reload(entry.service_tag)
-        await self.remove_cache_dirs([entry.cache_tag])
+        await self.remove_cache_dirs([cache_tag])
         return True
 
     async def cleanup_expired(self) -> int:
         """Remove all expired sessions. Returns count of removed sessions."""
         async with self._lock:
             now = datetime.now(UTC)
-            expired = []
-            for sid, entry in self._sessions.items():
-                if entry.in_use:
-                    continue
-                elapsed = (now - entry.last_accessed).total_seconds()
-                if entry.auth_status == AuthStatus.AUTHENTICATING:
-                    if elapsed > AUTH_INPUT_TIMEOUT:
-                        expired.append(sid)
-                elif elapsed > self.ttl:
-                    expired.append(sid)
-            ended_tags: set[str] = set()
-            cache_tags: list[str | None] = []
-            for sid in expired:
-                entry = self._sessions.pop(sid)
-                entry.end()
-                cache_tags.append(entry.cache_tag)
-                _publish("delete", entry, "expired")
-                ended_tags.add(entry.service_tag)
-            for tag in ended_tags:
-                _schedule_pending_reload(tag)
+            expired = [entry for entry in self._sessions.values() if self._expired(entry, now)]
+            cache_tags = [self._retire(entry, "expired") for entry in expired]
             if expired:
                 log.info(f"Cleaned up {len(expired)} expired sessions")
         await self.remove_cache_dirs(cache_tags)
         return len(expired)
+
+    def _idle_limit(self, entry: SessionEntry) -> float:
+        """The idle limit of a remote session: the TTL, or max(TTL, AUTH_INPUT_TIMEOUT) while its login runs."""
+        return max(self.ttl, AUTH_INPUT_TIMEOUT) if entry.auth_status == AuthStatus.AUTHENTICATING else self.ttl
+
+    def _expired(self, entry: SessionEntry, now: datetime) -> bool:
+        """The one expiry rule: no request holds the remote session and it is idle past its limit."""
+        return not entry.in_use and (now - entry.last_accessed).total_seconds() > self._idle_limit(entry)
+
+    def _retire(self, entry: SessionEntry, reason: str | None) -> str | None:
+        """End a remote session under the store lock and return its cache tag, for removal outside the lock.
+
+        A reason goes to the dashboard delete event and schedules a staged service reload; the shutdown
+        retire passes None and does neither.
+        """
+        del self._sessions[entry.session_id]
+        entry.end()
+        if reason is not None:
+            _publish("delete", entry, reason)
+            _schedule_pending_reload(entry.service_tag)
+        return entry.cache_tag
+
+    def track_login(self, task: asyncio.Task[None]) -> None:
+        """Hold a strong reference to a login task until it ends, so that close() can wait for it."""
+        self._logins.add(task)
+        task.add_done_callback(self._logins.discard)
 
     async def start_cleanup_loop(self) -> None:
         """Start periodic cleanup of expired sessions."""
@@ -334,20 +328,24 @@ class SessionStore:
         self._cleanup_task = asyncio.create_task(loop())
         log.info("Session cleanup loop started")
 
-    async def stop_cleanup_loop(self) -> None:
-        """Stop the periodic cleanup task."""
+    async def close(self) -> None:
+        """End every remote session at server shutdown, wait LOGIN_WAIT seconds for the running logins, stop the sweep.
+
+        A login thread can still write the remote session cache after its bridge ends. The store has forgotten
+        the session by then, so the login task of session_create_handler removes that cache directory again.
+        """
+        async with self._lock:
+            cache_tags = [self._retire(entry, None) for entry in list(self._sessions.values())]
+        if cache_tags:
+            log.info(f"Closed {len(cache_tags)} remote session(s) at shutdown")
+        await self.remove_cache_dirs(cache_tags)
+        if self._logins:
+            await asyncio.wait(set(self._logins), timeout=LOGIN_WAIT)
         if self._cleanup_task is not None:
             self._cleanup_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._cleanup_task
             self._cleanup_task = None
-
-    async def cancel_all_bridges(self) -> None:
-        """Cancel all active input bridges and close every remote session channel (called on server shutdown)."""
-        async with self._lock:
-            for entry in self._sessions.values():
-                entry.end()
-            count = len(self._sessions)
-        if count:
-            log.info(f"Cancelled bridges for {count} active session(s)")
 
     @classmethod
     async def remove_cache_dirs(cls, cache_tags: builtins.list[str | None]) -> None:

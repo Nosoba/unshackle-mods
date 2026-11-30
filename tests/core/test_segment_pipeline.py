@@ -13,9 +13,11 @@ from uuid import UUID
 import pytest
 
 from tests.core.test_all_drm import playready, widevine
+from unshackle.core import temp
 from unshackle.core.constants import DOWNLOAD_CANCELLED
 from unshackle.core.drm import ClearKey, ClearKeyCENC, ClearKeyCTR, MonaLisa, verify
 from unshackle.core.events import events
+from unshackle.core.manifests import segment_pipeline
 from unshackle.core.manifests.segment_pipeline import (
     RollingMerge,
     check_merged,
@@ -24,6 +26,7 @@ from unshackle.core.manifests.segment_pipeline import (
     license_drm,
 )
 from unshackle.core.remote_protocol import APIErrorCode
+from unshackle.core.tracks.segment_store import SegmentStore
 from unshackle.core.tracks.track import DownloadContext, Track
 
 INIT = b"init" * 8
@@ -107,10 +110,10 @@ class FakeDecrypter:
     def init_bytes(self) -> bytes:
         return DECRYPTED_INIT
 
-    def submit(self, segment: Path) -> Future:
+    def submit(self, segment: Path, output: Path) -> Future:
         self.calls.append(("submit", segment.exists()))
         future: Future = Future()
-        future.set_result(None)
+        future.set_result(segment)
         return future
 
     def finish(self) -> bytes:
@@ -137,7 +140,10 @@ def fetch(ctx: DownloadContext, downloader: FakeDownloader, **kw: Any) -> tuple[
     ctx.save_dir.mkdir(parents=True, exist_ok=True)
     track = SimpleNamespace(id="EXAMPLE", downloader=downloader)
     urls = [{"url": f"https://cdn.example/{i}.m4s"} for i in range(len(PARTS))]
-    return fetch_segments(track, ctx, SESSION, "EXAMPLE", urls, ctx.save_dir, "{i}.mp4", **kw)  # type: ignore[arg-type]
+    store = SegmentStore(track, ctx.save_dir)  # type: ignore[arg-type]
+    return fetch_segments(  # type: ignore[arg-type]
+        track, ctx, SESSION, "EXAMPLE", urls, ctx.save_dir, "{i}.mp4", store, **kw
+    )
 
 
 def test_rolling_merge_writes_the_init_then_the_segments_in_order(tmp_path, seen):
@@ -166,13 +172,13 @@ def test_without_rolling_merge_the_segments_stay_for_the_manifest_merge(tmp_path
     assert len(seen) == len(PARTS)
 
 
-def test_a_decrypter_gets_each_segment_before_its_event_and_heads_the_output(tmp_path, seen):
+def test_each_segment_gets_its_event_before_the_decrypter_and_the_decrypted_init_heads_the_output(tmp_path, seen):
     ctx = make_ctx(tmp_path)
     merger, decrypted_init = fetch(ctx, FakeDownloader(), rolling=True, init=INIT, decrypter=FakeDecrypter(seen))
 
     assert decrypted_init == DECRYPTED_INIT
     assert ctx.save_path.read_bytes() == DECRYPTED_INIT + b"".join(PARTS)
-    assert seen == [("submit", True), ("segment", True)] * len(PARTS) + [("finish", None)]
+    assert seen == [("segment", True), ("submit", True)] * len(PARTS) + [("finish", None)]
 
 
 def test_a_failure_closes_the_decrypter_and_removes_the_output(tmp_path, seen):
@@ -185,6 +191,22 @@ def test_a_failure_closes_the_decrypter_and_removes_the_output(tmp_path, seen):
     assert downloader.closed
     assert calls[-1] == ("close", None) and ("finish", None) not in calls
     assert not ctx.save_path.exists()
+
+
+def test_a_failed_rolling_merge_reads_the_free_space_before_it_removes_the_output(tmp_path, monkeypatch):
+    ctx = make_ctx(tmp_path)
+    present: list[bool] = []
+
+    def usage(path: Any) -> Any:
+        present.append(ctx.save_path.exists())
+        return SimpleNamespace(free=38_000_000)
+
+    monkeypatch.setattr(temp.shutil, "disk_usage", usage)
+    with pytest.raises(ConnectionError) as raised:
+        fetch(ctx, FakeDownloader(fail_after=2), rolling=True, init=INIT)
+
+    assert present == [True] and not ctx.save_path.exists()
+    assert temp.low_free_space(raised.value).startswith(", 38.0 MB free on ")
 
 
 def test_a_short_rolling_merge_raises_and_removes_the_output(tmp_path):
@@ -324,7 +346,7 @@ def no_hook(monkeypatch):
     monkeypatch.setattr(verify, "DECRYPT_HOOK", None)
 
 
-def test_complete_track_emits_downloaded_then_decrypts_then_cleans_up(tmp_path, seen, no_hook):
+def test_complete_track_decrypts_then_cleans_up(tmp_path, seen, no_hook):
     ctx = make_ctx(tmp_path)
     ctx.save_dir.mkdir()
     ctx.save_path.write_bytes(b"merged")
@@ -333,8 +355,8 @@ def test_complete_track_emits_downloaded_then_decrypts_then_cleans_up(tmp_path, 
 
     complete_track(track, ctx, drm)  # type: ignore[arg-type]
 
-    assert drm.events_before == ["downloaded"]
-    assert seen == [("downloaded", ctx.save_path), ("decrypted", drm)]
+    assert drm.events_before == []
+    assert seen == [("decrypted", drm)]
     assert ctx.save_path.read_bytes() == b"clear:merged"
     assert track.path == ctx.save_path and track.drm is None
     assert ctx.statuses == ["Decrypting", "Decrypted", "Downloaded"]
@@ -349,14 +371,64 @@ def test_complete_track_after_segment_decryption_only_checks(tmp_path, seen, no_
     complete_track(SimpleNamespace(path=None, drm=[drm]), ctx, drm, decrypt=False)  # type: ignore[arg-type]
 
     assert ctx.save_path.read_bytes() == b"merged"
-    assert [name for name, _ in seen] == ["downloaded", "decrypted"]
+    assert [name for name, _ in seen] == ["decrypted"]
+
+
+def test_complete_track_passes_the_track_kid_and_flags_a_repack(tmp_path, seen, monkeypatch):
+    kids: list[UUID | None] = []
+    monkeypatch.setattr(verify, "DECRYPT_HOOK", lambda drm, path, licence, kid, decrypt, track: kids.append(kid))
+    monkeypatch.setattr(segment_pipeline, "has_encrypted_sample_entry", lambda path: True)
+    ctx = make_ctx(tmp_path)
+    ctx.save_path.write_bytes(b"merged")
+    drm = FakeDRM(seen)
+    track = SimpleNamespace(path=None, drm=[drm], needs_repack=False)
+
+    complete_track(track, ctx, drm, kid=KID)  # type: ignore[arg-type]
+
+    assert kids == [KID]
+    assert track.needs_repack
+
+
+def test_complete_track_runs_the_service_sample_decrypter(tmp_path, seen, monkeypatch):
+    asked: list[int] = []
+
+    def decrypt_file(path, key_for):
+        key_for(None, SimpleNamespace(index=2))
+        path.write_bytes(b"clear:" + path.read_bytes())
+
+    monkeypatch.setattr(segment_pipeline.cbcs, "decrypt_file", decrypt_file)
+    ctx = make_ctx(tmp_path, sample_decrypter=lambda entry: asked.append(entry) or b"k" * 16)
+    ctx.save_path.write_bytes(b"merged")
+    track = SimpleNamespace(path=None, drm=None, needs_repack=False)
+
+    complete_track(track, ctx, None)  # type: ignore[arg-type]
+
+    assert asked == [2]
+    assert seen == [("decrypted", None)]
+    assert ctx.save_path.read_bytes() == b"clear:merged"
+    assert ctx.statuses == ["Decrypting", "Decrypted", "Downloaded"]
+    assert not track.needs_repack
+
+
+def test_complete_track_skips_the_sample_decrypter_after_a_cancel(tmp_path, seen):
+    ctx = make_ctx(tmp_path, sample_decrypter=lambda entry: pytest.fail("decrypter asked after a cancel"))
+    ctx.save_path.write_bytes(b"partial")
+    DOWNLOAD_CANCELLED.set()
+
+    complete_track(SimpleNamespace(path=None, drm=None), ctx, None)  # type: ignore[arg-type]
+
+    assert seen == []
+    assert ctx.save_path.read_bytes() == b"partial"
 
 
 def test_complete_track_without_drm_skips_the_decryption(tmp_path, seen):
     ctx = make_ctx(tmp_path)
     ctx.save_path.write_bytes(b"merged")
 
-    complete_track(SimpleNamespace(path=None, drm=None), ctx, None)  # type: ignore[arg-type]
+    track = SimpleNamespace(path=None, drm=None)
 
-    assert seen == [("downloaded", ctx.save_path)]
+    complete_track(track, ctx, None)  # type: ignore[arg-type]
+
+    assert seen == []
+    assert track.path == ctx.save_path
     assert ctx.statuses == ["Downloaded"]

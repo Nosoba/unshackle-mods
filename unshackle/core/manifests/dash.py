@@ -31,6 +31,7 @@ from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_ALL_DRM, DOWNLOAD_LICENCE_ONLY, AnyTrack
 from unshackle.core.downloaders.requests import parse_content_range, range_answers, request_range
 from unshackle.core.drm import DRM_T, ClearKeyCENC, PlayReady, Widevine
+from unshackle.core.drm.cenc import COMMON_ID, PLACEHOLDER_KIDS, common_pssh_kids
 from unshackle.core.drm.segment_decrypt import SEGMENT_DRM_T, SegmentDecrypter, can_use
 from unshackle.core.drm.verify import walk
 from unshackle.core.manifests.segment_pipeline import (
@@ -42,7 +43,8 @@ from unshackle.core.manifests.segment_pipeline import (
 )
 from unshackle.core.manifests.trim import trim_overlaps
 from unshackle.core.session import RnetSession, unrecorded
-from unshackle.core.tracks import Audio, DownloadContext, Subtitle, Tracks, Video, resume
+from unshackle.core.tracks import Audio, DownloadContext, Subtitle, Tracks, Video
+from unshackle.core.tracks.segment_store import DownloadMode, SegmentStore
 from unshackle.core.tracks.track import DRM_PREFERENCE_TYPES, Track, parse_sidx
 from unshackle.core.utilities import is_close_match, log_event, try_ensure_utf8
 from unshackle.core.utils import run_proxy
@@ -299,6 +301,12 @@ class DASH:
         All Track URLs will be a list of segment URLs.
         """
         tracks = Tracks()
+        skipped = 0
+        codec_types: dict[str, type[Video] | type[Audio] | type[Subtitle]] = {
+            "video": Video,
+            "audio": Audio,
+            "text": Subtitle,
+        }
 
         filtered_period_ids: list[str] = []
 
@@ -342,29 +350,36 @@ class DASH:
                     if content_type == "application" and mime_type and "/mp4" not in mime_type:
                         content_type = "text"
 
-                    if mime_type == "application/mp4" or content_type == "application":
-                        # likely mp4-boxed subtitles
-                        # TODO: It may not actually be subtitles
-                        try:
+                    try:
+                        if mime_type == "application/mp4" or content_type == "application":
+                            # likely mp4-boxed subtitles
+                            # TODO: It may not actually be subtitles
                             real_codec = Subtitle.Codec.from_mime(codecs or "")
                             content_type = "text"
                             mime_type = f"application/mp4; codecs='{real_codec.value.lower()}'"
-                        except ValueError:
-                            raise ValueError(
-                                f"Unsupported content type '{content_type}' with codecs of '{codecs}'"
-                            ) from None
 
-                    if content_type == "text" and mime_type and "/mp4" not in mime_type:
-                        # mimeType likely specifies the subtitle codec better than `codecs`
-                        codecs = mime_type.split("/")[1]
+                        if content_type == "text" and mime_type and "/mp4" not in mime_type:
+                            # mimeType likely specifies the subtitle codec better than `codecs`
+                            codecs = mime_type.split("/")[1]
+
+                        codec_type = codec_types.get(content_type or "")
+                        track_codec: Any = (
+                            codec_type.Codec.from_codecs(codecs or ("vtt" if codec_type is Subtitle else ""))
+                            if codec_type
+                            else None
+                        )
+                    except ValueError:
+                        logging.getLogger("DASH").warning(
+                            f"Skipped DASH Representation '{rep.get('id')}': unsupported codec '{codecs or ''}'"
+                        )
+                        skipped += 1
+                        continue
 
                     video_args: dict[str, Any] = {}
                     track_type: type[Video] | type[Audio] | type[Subtitle]
-                    track_codec: Any  # always the Codec of track_type, a pairing mypy cannot express
                     track_args: dict[str, Any]
                     if content_type == "video":
                         track_type = Video
-                        track_codec = Video.Codec.from_codecs(codecs or "")
                         track_fps = get("frameRate")
                         if not track_fps and segment_base is not None:
                             track_fps = segment_base.get("timescale")
@@ -391,7 +406,6 @@ class DASH:
                         video_args["stereo"] = Video.is_stereo(codecs, get("supplementalCodecs"))
                     elif content_type == "audio":
                         track_type = Audio
-                        track_codec = Audio.Codec.from_codecs(codecs or "")
                         track_args = dict(
                             bitrate=get("bandwidth") or None,
                             channels=self.get_audio_channels(adaptation_set, rep),
@@ -401,7 +415,6 @@ class DASH:
                         )
                     elif content_type == "text":
                         track_type = Subtitle
-                        track_codec = Subtitle.Codec.from_codecs(codecs or "vtt")
                         track_args = dict(
                             cc=self.is_closed_caption(adaptation_set),
                             sdh=self.is_sdh(adaptation_set),
@@ -459,6 +472,9 @@ class DASH:
 
             break
 
+        if skipped and not tracks:
+            raise ValueError(f"No DASH Representation has a supported codec: {skipped} skipped")
+
         tracks.manifest_url = self.url
 
         log_event(
@@ -501,9 +517,8 @@ class DASH:
         # Preserve existing DRM if it was set by the service, especially when service set Widevine
         # but manifest only contains PlayReady protection (common scenario for some services)
         existing_drm = track.drm
-        manifest_drm = DASH.get_drm(
-            representation.findall("ContentProtection") + adaptation_set.findall("ContentProtection")
-        )
+        protections = representation.findall("ContentProtection") + adaptation_set.findall("ContentProtection")
+        manifest_drm = DASH.get_drm(protections)
 
         # Only override existing DRM if:
         # 1. No existing DRM was set, OR
@@ -647,6 +662,8 @@ class DASH:
         elif not track.drm and init_data and isinstance(track, (Video, Audio)):
             pssh_init = init_data
             track.drm_from_pssh(cdm, lambda system: system.from_init_data(pssh_init), log)
+        if not track.drm and (clearkey := DASH.get_common_clearkey(protections)):
+            track.drm = [clearkey]
 
         drm = track.get_drm_for_cdm(cdm)
         license_drm(track, drm, ctx, track_kid, probe=lambda: track.get_key_id(url=segments[0][0], session=session))
@@ -673,18 +690,34 @@ class DASH:
         # subtitle segments are tiny, the post-download merge costs nothing there
         use_rolling_merge = not collapse_single_url and config.merge_segments and not isinstance(track, Subtitle)
 
+        is_text_subtitle = (
+            not drm and isinstance(track, Subtitle) and track.codec not in (Subtitle.Codec.fVTT, Subtitle.Codec.fTTML)
+        )
+        known = timed and len(period_starts) > 1
+        rebase_vtt = known and is_text_subtitle and track.codec == Subtitle.Codec.WebVTT
+
+        decrypter: SegmentDecrypter | None = None
+        if use_segment_decrypt and init_data:
+            decrypter = SegmentDecrypter(cast(SEGMENT_DRM_T, drm), init_data, save_dir.parent, ctx.max_workers)
+
+        rebase: PeriodRebase | None = None
+        timescale = mdhd_timescale(init_data) if known and init_data and not is_text_subtitle else None
+        if timescale:
+            rebase = PeriodRebase(period_starts, timescale)
+        append = rebase.append if rebase else partial(append_segment, is_text_subtitle=is_text_subtitle)
+
+        store = SegmentStore(track, save_dir)
         if not collapse_single_url:
-            # per-segment decryption rewrites each segment in place, so a segment kept from an
-            # earlier run would either be decrypted twice or never at all; a rolling merge
-            # unlinks each segment as it is appended, so there is nothing left to reuse
-            can_resume = config.continue_downloads and not use_segment_decrypt and not use_rolling_merge
-            # reuse a prior run's segments only when the fingerprint proves the segmentation unchanged
-            digest = resume.fingerprint(track.url, segments)
-            if not (can_resume and resume.reusable(save_dir, digest)):
-                shutil.rmtree(save_dir, ignore_errors=True)
-            save_dir.mkdir(parents=True, exist_ok=True)
-            if can_resume:
-                resume.write_sidecar(save_dir, digest)
+            store.open(
+                track.url,
+                segments,
+                mode=DownloadMode(
+                    segment_keys=decrypter.track_keys if decrypter else (),
+                    rolling_merge=use_rolling_merge,
+                    stateful_merge=rebase is not None,
+                    merge_rewrites=rebase_vtt,
+                ),
+            )
 
         urls: list[dict[str, Any]]
         if collapse_single_url:
@@ -712,21 +745,6 @@ class DASH:
             },
         )
 
-        is_text_subtitle = (
-            not drm and isinstance(track, Subtitle) and track.codec not in (Subtitle.Codec.fVTT, Subtitle.Codec.fTTML)
-        )
-
-        decrypter: SegmentDecrypter | None = None
-        if use_segment_decrypt and init_data:
-            decrypter = SegmentDecrypter(cast(SEGMENT_DRM_T, drm), init_data, save_dir.parent, ctx.max_workers)
-
-        rebase: PeriodRebase | None = None
-        known = timed and len(period_starts) > 1
-        timescale = mdhd_timescale(init_data) if known and init_data and not is_text_subtitle else None
-        if timescale:
-            rebase = PeriodRebase(period_starts, timescale)
-        append = rebase.append if rebase else partial(append_segment, is_text_subtitle=is_text_subtitle)
-
         merger, init_data = fetch_segments(
             track,
             ctx,
@@ -735,6 +753,7 @@ class DASH:
             urls,
             output_dir,
             filename,
+            store,
             rolling=use_rolling_merge,
             init=init_data,
             append=append,
@@ -745,8 +764,7 @@ class DASH:
             with open(save_path, "r+b") as collapsed:
                 collapsed.truncate(collapse_span[1] + 1)
         elif merger:
-            for control_file in save_dir.glob("*.!dev"):
-                control_file.unlink(missing_ok=True)
+            store.merging()
             check_merged(merger, len(segments), track, ctx, "DASH")
         else:
             if not save_dir.exists():
@@ -765,8 +783,7 @@ class DASH:
                 )
                 raise FileNotFoundError(error_msg)
 
-            for control_file in save_dir.glob("*.!dev"):
-                control_file.unlink(missing_ok=True)
+            store.merging()
 
             segments_to_merge = [x for x in sorted(save_dir.iterdir()) if x.is_file()]
 
@@ -802,7 +819,7 @@ class DASH:
                 )
                 raise FileNotFoundError(error_msg)
 
-            if known and is_text_subtitle and track.codec == Subtitle.Codec.WebVTT:
+            if rebase_vtt:
                 firsts = sorted(period_starts)
                 groups: list[list[Path]] = [[] for _ in firsts]
                 for segment_file in segments_to_merge:
@@ -1512,11 +1529,6 @@ class DASH:
     @staticmethod
     def get_drm(protections: list[Element]) -> list[DRM_T]:
         drm: list[DRM_T] = []
-        PLACEHOLDER_KIDS = {
-            UUID("00000000-0000-0000-0000-000000000000"),  # All zeros (key rotation default)
-            UUID("00010203-0405-0607-0809-0a0b0c0d0e0f"),  # Sequential 0x00-0x0f
-            UUID("00010203-0405-0607-0809-101112131415"),  # Shaka Packager test pattern
-        }
 
         for protection in protections:
             urn = (protection.get("schemeIdUri") or "").lower()
@@ -1575,52 +1587,71 @@ class DASH:
             elif urn == ClearKeyCENC.urn:
                 # W3C EME ClearKey (org.w3.clearkey): match the scheme UUID alone,
                 # value="ClearKey1.0" is spec'd (DASH-IF CCP) but not required in the wild
-                kid_attr = protection.get("default_KID") or protection.get("{urn:mpeg:cenc:2013}default_KID")
-                kid = None
-                if kid_attr:
-                    try:
-                        kid = UUID(kid_attr)
-                    except ValueError:
-                        try:
-                            kid = UUID(bytes=base64.b64decode(kid_attr))
-                        except ValueError:
-                            kid = None
-
-                if not kid:
-                    # DASH-IF puts default_KID on the sibling mp4protection element
-                    kid = next(
-                        (
-                            UUID(p.get("default_KID") or p.get("{urn:mpeg:cenc:2013}default_KID"))
-                            for p in protections
-                            if p.get("default_KID") or p.get("{urn:mpeg:cenc:2013}default_KID")
-                        ),
-                        None,
-                    )
-
-                if not kid or kid in PLACEHOLDER_KIDS:
-                    continue
-
-                # license URL appears under several namespaces/casings in the wild
-                laurl = next(
-                    (
-                        text.strip()
-                        for name in (
-                            "{https://dashif.org/CPS}Laurl",
-                            "{https://dashif.org/CPS}laurl",
-                            "{http://dashif.org/guidelines/clearKey}Laurl",
-                            "{http://dashif.org/guidelines/clearKey}laurl",
-                            "Laurl",
-                            "laurl",
-                        )
-                        for text in [protection.findtext(name)]
-                        if text and text.strip()
-                    ),
-                    None,
-                )
-
-                drm.append(ClearKeyCENC(kids=[kid], laurl=laurl))
+                clearkey = DASH.get_clearkey(protection, protections)
+                if clearkey:
+                    drm.append(clearkey)
 
         return drm
+
+    @staticmethod
+    def default_kid(protection: Element) -> UUID | None:
+        """The default_KID of a ContentProtection, given as a UUID or base64, or None when it has none or it is no KID."""
+        kid_attr = protection.get("default_KID") or protection.get("{urn:mpeg:cenc:2013}default_KID")
+        if not kid_attr:
+            return None
+        try:
+            return UUID(kid_attr)
+        except ValueError:
+            try:
+                return UUID(bytes=base64.b64decode(kid_attr))
+            except ValueError:
+                return None
+
+    @staticmethod
+    def get_common_clearkey(protections: list[Element]) -> ClearKeyCENC | None:
+        """The ClearKeyCENC of the first W3C common PSSH ContentProtection that names a real KID, or None.
+
+        A common PSSH names KIDs for any DRM system, so the caller asks for it only after the manifest and the init
+        segment gave no other DRM system.
+        """
+        common = (p for p in protections if (p.get("schemeIdUri") or "").lower() == f"urn:uuid:{COMMON_ID}")
+        return next(filter(None, (DASH.get_clearkey(p, protections) for p in common)), None)
+
+    @staticmethod
+    def get_clearkey(protection: Element, protections: list[Element]) -> ClearKeyCENC | None:
+        """The ClearKeyCENC of a ClearKey or W3C common PSSH ContentProtection, or None when it names no real KID.
+
+        The KID is the default_KID of the element, else of a sibling (DASH-IF puts it on mp4protection), else each KID
+        of its common PSSH box.
+        """
+        kid = next(filter(None, map(DASH.default_kid, [protection, *protections])), None)
+        kids = (
+            [kid]
+            if kid and kid not in PLACEHOLDER_KIDS
+            else common_pssh_kids(protection.findtext("{urn:mpeg:cenc:2013}pssh") or protection.findtext("pssh"))
+        )
+        if not kids:
+            return None
+
+        # license URL appears under several namespaces/casings in the wild
+        laurl = next(
+            (
+                text.strip()
+                for name in (
+                    "{https://dashif.org/CPS}Laurl",
+                    "{https://dashif.org/CPS}laurl",
+                    "{http://dashif.org/guidelines/clearKey}Laurl",
+                    "{http://dashif.org/guidelines/clearKey}laurl",
+                    "Laurl",
+                    "laurl",
+                )
+                for text in [protection.findtext(name)]
+                if text and text.strip()
+            ),
+            None,
+        )
+
+        return ClearKeyCENC(kids=kids, laurl=laurl)
 
     @staticmethod
     def pt_to_sec(d: str | float) -> float:

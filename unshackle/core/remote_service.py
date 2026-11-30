@@ -19,6 +19,7 @@ import shlex
 import sys
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import replace
 from functools import partial
 from http.cookiejar import CookieJar
 from threading import Lock, local
@@ -49,7 +50,7 @@ from unshackle.core.drm import cbcs, real_kids, whole_file_cipher
 from unshackle.core.drm.cenc import drm_stub
 from unshackle.core.drm.discovery import track_pssh
 from unshackle.core.launch import launch_keys
-from unshackle.core.manifests.snapshot import match_track, restore
+from unshackle.core.manifests.snapshot import match_track
 from unshackle.core.proxies.resolve import is_loopback
 from unshackle.core.remote_protocol import (
     BAD_KEY_ROUTE,
@@ -72,6 +73,8 @@ from unshackle.core.remote_protocol import (
     ClientLogin,
     LicenseReply,
     LicenseRequest,
+    LicensingMode,
+    Licensor,
     SegmentFilterReply,
     SegmentFilterRequest,
     SegmentsRequest,
@@ -82,6 +85,7 @@ from unshackle.core.remote_protocol import (
     TrackKeys,
     TracksReply,
     TracksRequest,
+    cap_note,
     coded,
 )
 from unshackle.core.search_result import SearchResult
@@ -91,14 +95,14 @@ from unshackle.core.titles import Title_T, Titles_T, remap_titles
 from unshackle.core.titles.episode import Episode, Series
 from unshackle.core.titles.movie import Movies
 from unshackle.core.titles.music import Album, Song
-from unshackle.core.tracks import Chapter, Chapters, Tracks
+from unshackle.core.tracks import Chapters, Tracks
 from unshackle.core.tracks.track import Track
 from unshackle.core.tunnel import PROXY_PORTS, TunnelClient, parse_retry_after
 from unshackle.core.utils import run_proxy
 from unshackle.core.utils.collections import ci_get
 from unshackle.core.utils.redact import redact_path, redact_text, safe_display_url
 from unshackle.core.utils.service_params import service_options
-from unshackle.core.wire import apply_title_fields, build_title, build_tracks
+from unshackle.core.wire import apply_tracks_reply, build_chapters, build_title
 
 if TYPE_CHECKING:
     from unshackle.core.remote_channel import Channel
@@ -292,6 +296,14 @@ class RemoteClient:
             raise RemoteError(f"Could not connect to remote server at {server_url}", ClientErrorKind.CONNECT) from None
         except requests.Timeout:
             raise self.timed_out(endpoint) from None
+        except (requests.exceptions.ChunkedEncodingError, requests.exceptions.ContentDecodingError):
+            raise RemoteError(
+                f"The remote server's answer to {endpoint} was cut off", ClientErrorKind.CONNECT
+            ) from None
+        except requests.RequestException as e:
+            raise RemoteError(
+                f"Request to remote server failed on {endpoint}: {type(e).__name__}", ClientErrorKind.UNKNOWN
+            ) from None
         if resp.status_code < 400 and "octet-stream" in resp.headers.get("Content-Type", ""):
             return {"body": resp.content}
         try:
@@ -317,8 +329,9 @@ class RemoteClient:
             )
             if error_code in expect:
                 return detail
-            if optional and error_code != APIErrorCode.SESSION_NOT_FOUND:
-                log.debug(f"Optional endpoint {endpoint} unavailable [{error_code}]: {error_msg}")
+            # an older server without the route answers aiohttp's own 404, which names no error code
+            if optional and resp.status_code == 404 and "error_code" not in detail:
+                log.debug(f"Optional endpoint {endpoint} is not on this server: {error_msg}")
                 return {}
             if self.tunnel and self.tunnel.lost:
                 raise RemoteError(
@@ -416,42 +429,6 @@ def sample_batches(samples: list[bytes]) -> Iterator[list[bytes]]:
         yield batch
 
 
-def apply_service_track_data(tracks: Tracks, data: dict[str, Any]) -> None:
-    """Overlay the service-set ``track.data`` the server sent.
-
-    Runs after the manifest re-parse so a service value wins over the parser's own for
-    the same key, as it does on the server.
-    """
-    by_id = {str(t.id): t for t in list(tracks.videos) + list(tracks.audio) + list(tracks.subtitles)}
-    for key in ("video", "audio", "subtitles"):
-        for entry in data.get(key, []):
-            track = by_id.get(str(entry.get("id")))
-            extra = entry.get("data")
-            if track is not None and isinstance(extra, dict):
-                track.data.update(extra)
-
-
-def apply_session_cookies(session: requests.Session, result: dict) -> None:
-    """Copy the server's session cookies into ``session``, each scoped to its own domain.
-
-    An older server sends only ``session_cookies`` names and values, so those cookies go to every host.
-    It skips malformed entries.
-    """
-    jar = result.get("session_cookie_jar")
-    if not isinstance(jar, list):
-        old = result.get("session_cookies")
-        jar = [{"name": k, "value": v} for k, v in old.items()] if isinstance(old, dict) else []
-    for c in jar:
-        if isinstance(c, dict) and isinstance(c.get("name"), str) and isinstance(c.get("value"), str):
-            session.cookies.set(
-                c["name"],
-                c["value"],
-                domain=str(c.get("domain") or ""),
-                path=str(c.get("path") or "/"),
-                secure=bool(c.get("secure")),
-            )
-
-
 def segment_uri_filter(uris: Iterable[Any]) -> Callable[[Any], bool]:
     """Return an HLS ``OnSegmentFilter`` that drops the segments with these URIs.
 
@@ -506,30 +483,24 @@ def resolve_server(server_name: str | None) -> tuple[str, str, dict]:
     if not remote_services:
         raise click.ClickException("No 'remote_services' in your unshackle.yaml")
 
+    available = ", ".join(remote_services.keys())
     if server_name:
-        svc = remote_services.get(server_name)
+        name, svc = server_name, remote_services.get(server_name)
         if not svc:
-            available = ", ".join(remote_services.keys())
             raise click.ClickException(f"Remote service '{server_name}' not found, available: {available}")
-        services = svc.get("services", {})
-        services["_server_cdm"] = svc.get("server_cdm")
-        services["_auth_headers"] = resolve_auth_headers(svc, server_name)
-        services["_timeout"] = svc.get("timeout")
-        return svc["url"], svc.get("api_key", ""), services
-
-    if len(remote_services) == 1:
+    elif len(remote_services) == 1:
         name, svc = next(iter(remote_services.items()))
         if name not in ANNOUNCED_SERVERS:
             ANNOUNCED_SERVERS.add(name)
             log.info(f"Using remote service: {name}")
-        services = svc.get("services", {})
-        services["_server_cdm"] = svc.get("server_cdm")
-        services["_auth_headers"] = resolve_auth_headers(svc, name)
-        services["_timeout"] = svc.get("timeout")
-        return svc["url"], svc.get("api_key", ""), services
+    else:
+        raise click.ClickException(f"Multiple remote services configured, pick one with --server: {available}")
 
-    available = ", ".join(remote_services.keys())
-    raise click.ClickException(f"Multiple remote services configured, pick one with --server: {available}")
+    services = dict(svc.get("services") or {})
+    services["_server_cdm"] = svc.get("server_cdm")
+    services["_auth_headers"] = resolve_auth_headers(svc, name)
+    services["_timeout"] = svc.get("timeout")
+    return svc["url"], svc.get("api_key", ""), services
 
 
 REMOTE_LIST_TTL = 300.0
@@ -603,11 +574,10 @@ def make_remote_service(
     ``apply_overrides`` False keeps the per-service ``remote_services.<name>.services`` overrides out of this
     process's global config.
     """
-    url, api_key, live = resolve_server(server_name)
-    own = ci_get(live, service_tag)
-    # resolve_server hands back the live config dict; concurrent requests for other tags must not share it
+    url, api_key, services = resolve_server(server_name)
+    own = ci_get(services, service_tag)
     tag = service_tag.lower()
-    services_config = {k: v for k, v in live.items() if not (isinstance(k, str) and k.lower() == tag)}
+    services_config = {k: v for k, v in services.items() if not (isinstance(k, str) and k.lower() == tag)}
     if isinstance(own, dict) and "server_cdm" in own:
         own = dict(own)
         services_config["_server_cdm"] = own.pop("server_cdm")
@@ -838,6 +808,10 @@ class RemoteService(TitleSource):
 
     server_cdm_type: str = "widevine"
     channel: Channel | None = None
+    licensing: LicensingMode | None = None
+    """The server's answer to who licenses this remote session; an older server gives it in the tracks reply."""
+    _server_cdm_request: bool | None = None
+    """This client's own server CDM choice; None leaves it to the server."""
 
     def __init__(
         self,
@@ -900,10 +874,7 @@ class RemoteService(TitleSource):
         record_requests(self.session)
 
         svc_config = services_config.get(service_tag, {})
-        self._server_cdm: bool | None = services_config.get("_server_cdm")
-        self._server_vault = False
-        self._server_device = False
-        self._local_vaults_only = False
+        self._server_cdm_request = services_config.get("_server_cdm")
         self._server_accounts: dict | None = services_config.get("_server_accounts")
         self._anonymous_search = bool(services_config.get("_anonymous_search"))
         # read before apply_service_config merges the server's values into the same section
@@ -966,10 +937,14 @@ class RemoteService(TitleSource):
             if self.client.tunnel:  # a search is one request, so its tunnel ends with it
                 self.client.tunnel.stop()
         self.save_returned_cache(response.get("cache") or {}, profile)
-        for result in response.get("results") or []:
-            yield SearchResult(
-                result["id"], result["title"], result.get("description"), result.get("label"), result.get("url")
-            )
+        with malformed_answer("search results"):
+            results = [
+                SearchResult(
+                    result["id"], result["title"], result.get("description"), result.get("label"), result.get("url")
+                )
+                for result in response.get("results") or []
+            ]
+        yield from results
 
     def client_login(self, profile: str | None) -> ClientLogin:
         """The credentials, cookies and cache to send, or nothing when the server manages the account."""
@@ -1102,8 +1077,9 @@ class RemoteService(TitleSource):
         cdm_only = bool(self.ctx.parent and self.ctx.parent.params.get("cdm_only"))
         if cdm_only and cdm is None:
             raise click.ClickException(f"--cdm-only over --remote needs a local CDM for {self.service_tag}")
-        cdm_entry = cdm is not None and self.ctx.obj.cdm_entry and self._server_cdm is None
-        if not (cdm_entry or cdm_name or self._server_cdm is not None) and ci_get(config.cdm, self.service_tag):
+        expected = self.expected_server_cdm
+        cdm_entry = cdm is not None and self.ctx.obj.cdm_entry and expected is None
+        if not (cdm_entry or cdm_name or expected is not None) and ci_get(config.cdm, self.service_tag):
             self.log.warning(
                 f"The cdm entry for {self.service_tag} did not load a device for this remote session, "
                 "so the server decides who licenses it"
@@ -1112,8 +1088,8 @@ class RemoteService(TitleSource):
             from unshackle.core.cdm.detect import cdm_system
 
             if cdm_entry or cdm_name or cdm_only:
-                self._server_cdm = False
-            if self._server_cdm is False:
+                self._server_cdm_request = expected = False
+            if expected is False:
                 create_data["server_cdm"] = False
             create_data["cdm_type"] = cdm_system(cdm) or "widevine"
             level = getattr(cdm, "security_level", None)
@@ -1154,25 +1130,21 @@ class RemoteService(TitleSource):
         atexit.register(self.close)
         # an older server omits the field, and the tracks response settles it
         if "server_cdm" in result:
-            self.adopt_session_cdm(bool(result["server_cdm"]), result.get("server_cdm_max_height"))
-        self._server_device = bool(result.get("server_device"))
-        if cdm_only and self._server_device:
+            answer = LicensingMode.from_created(result)
+            self.adopt_session_cdm(replace(answer, server_vault=False) if cdm_only else answer, expected)
+        lent = bool(self.licensing and self.licensing.server_device)
+        if cdm_only and lent:
             raise click.ClickException(
                 f"--cdm-only cannot license {self.service_tag}: the remote session runs on the server's device"
             )
-        if cdm_entry and self._server_cdm is False and not self._server_device:
+        if cdm_entry and self.expected_server_cdm is False:
             self.log.info(
                 f"The cdm config has an entry for {self.service_tag}, so your own device licenses "
                 "this remote session and not the server CDM"
             )
-        vault = bool(result.get("server_vault"))
-        if self._server_device:
-            self._server_cdm = True
-            whose = "the server vault or yours" if vault else "your vaults only"
+        if lent:
+            whose = "your vaults only" if self.local_vaults_only else "the server vault or yours"
             self.log.info(f"This session runs on the server's device: keys come from {whose}")
-        self._server_vault = vault and not self._server_cdm and not cdm_only
-        # without the server vault grant the server refuses every key request, so none is sent
-        self._local_vaults_only = self._server_device and not vault
 
         from unshackle.core.remote_channel import open_channel
 
@@ -1192,7 +1164,12 @@ class RemoteService(TitleSource):
     @property
     def local_vaults_only(self) -> bool:
         """True for a remote session on the server's device whose API key cannot read the server vault."""
-        return getattr(self, "_local_vaults_only", False)
+        return self.licensing is not None and self.licensing.local_vaults_only
+
+    @property
+    def expected_server_cdm(self) -> bool | None:
+        """Whether the server gives this remote session its keys: the server's answer, else this client's request."""
+        return self.licensing.keys_from_server if self.licensing else self._server_cdm_request
 
     def report_local_fallback(self) -> None:
         """Say the local CDM licenses because the server CDM is not granted.
@@ -1205,27 +1182,26 @@ class RemoteService(TitleSource):
             "falling back to the local CDM"
         )
 
-    def adopt_session_cdm(self, server_cdm: bool, max_height: int | None) -> None:
+    def adopt_session_cdm(self, answer: LicensingMode, expected: bool | None) -> None:
         """Take the server's choice of who licenses this remote session, and say why when a cap made it.
 
         A remote session on the server's lent device keeps the server-CDM flow: dl checks the local vaults, then asks the
-        server, which answers only from its vault. ``_server_cdm`` is False on entry when the user picked the local
-        device, so a server that keeps its own CDM gets a warning.
+        server, which answers only from its vault. ``expected`` is False when the user picked the local device, so a
+        server that keeps its own CDM gets a warning.
         """
-        if getattr(self, "_server_device", False):
-            self._server_cdm = True
+        was_lent = self.licensing is not None and self.licensing.server_device
+        self.licensing = answer
+        if was_lent:
             return
-        if self._server_cdm is False and server_cdm:
-            self._server_cdm = True
+        if expected is False and answer.server_cdm:
             self.log.warning("The server CDM licenses this remote session, so your own device is not used")
             return
-        if self._server_cdm and not server_cdm and max_height is None:
+        if expected and not answer.server_cdm and answer.max_height is None:
             self.report_local_fallback()
-        self._server_cdm = server_cdm
-        if max_height is None:
+        if answer.max_height is None:
             return
-        message = f"The server CDM licenses up to {max_height}p for this API key"
-        if not server_cdm:
+        message = cap_note(answer.max_height)
+        if not answer.server_cdm:
             message += "; licensing with your own device"
         elif self.local_cdm is not None:
             message += "; pass a higher -q to license above it with your own device"
@@ -1252,7 +1228,8 @@ class RemoteService(TitleSource):
     def recover(self, session_id: str | None, kind: str) -> bool:
         """Whether a call that failed with ``kind`` can run again, on the same session or on a new one.
 
-        The same session takes the call again only after a connect error, as a timed-out call may have run.
+        The same session takes the call again only after a connect error, an answer cut off after its headers
+        included, as a timed-out call may have run.
         """
         with self._reopen_lock:
             if self._session_id != session_id:  # another thread already reopened it
@@ -1285,12 +1262,20 @@ class RemoteService(TitleSource):
             time.sleep(random.uniform(delay / 2, delay))  # nosec B311
             delay = min(delay * 2, 30.0)
 
+    def licence_path(self) -> object:
+        """Where this remote session takes its keys from, which a reopened session must keep.
+
+        A lent-device session that loses the server vault goes on with the local vaults only.
+        """
+        licensing = self.licensing
+        return (licensing.licensor, licensing.vault_first) if licensing else self._server_cdm_request
+
     def reopen(self) -> bool:
         """Open a new remote session after the server lost this one, and load the current title's tracks on it again.
 
         A track the new remote session gives another id keeps its old one here, and calls translate it.
         """
-        grants = (self._server_cdm, self._server_device, self._server_vault)
+        grants = self.licence_path()
         self.close_channel()
         self._session_id = None
         if self.client.tunnel:  # the server forgot the tunnel too
@@ -1326,7 +1311,7 @@ class RemoteService(TitleSource):
             if e.kind not in RECOVERABLE:
                 raise
             return False
-        if (self._server_cdm, self._server_device, self._server_vault) != grants:
+        if self.licence_path() != grants:
             raise RemoteError(
                 "The new remote session licenses differently from the lost one", ClientErrorKind.GRANTS_CHANGED
             )
@@ -1407,26 +1392,17 @@ class RemoteService(TitleSource):
         finally:
             self.drain_server_logs()
         with malformed_answer("tracks"):
-            tracks = build_tracks(result)
-
-            remote_title = result.get("title") or {}
-            if remote_title:
-                apply_title_fields(title, remote_title)
-
-            session_fields = cast(TracksReply, result)
-            for k, v in session_fields.get("session_headers", {}).items():
-                if k.lower() not in ("host", "content-length", "content-type"):
-                    self.session.headers[k] = v
-            apply_session_cookies(self.session, result)
-
-            restore(tracks, result)
-            apply_service_track_data(tracks, result)
-
-        server_cdm = bool(session_fields.get("server_cdm", False)) or getattr(self, "_server_device", False)
-        if self._server_cdm is None:
-            self._server_cdm = server_cdm
-        elif self._server_cdm and not server_cdm:
-            self._server_cdm = False
+            tracks = apply_tracks_reply(result, title, self.session)
+        session_fields = cast(TracksReply, result)
+        server_cdm = bool(session_fields.get("server_cdm", False))
+        if self.licensing is None:
+            request = self._server_cdm_request
+            if request and not server_cdm:
+                self.report_local_fallback()
+            server_cdm = server_cdm and request is not False
+            self.licensing = LicensingMode(Licensor.SERVER_CDM if server_cdm else Licensor.CLIENT_DEVICE)
+        elif self.licensing.server_cdm and not server_cdm:
+            self.licensing = replace(self.licensing, licensor=Licensor.CLIENT_DEVICE)
             self.report_local_fallback()
         self.server_cdm_type = session_fields.get("server_cdm_type", "widevine")
         self._sample_decrypt_tracks.update(session_fields.get("sample_decrypt_tracks") or [])
@@ -1478,15 +1454,19 @@ class RemoteService(TitleSource):
         def segment_filter(segment: Any) -> bool:
             unwanted = self._segment_filters.get(track_id)
             if unwanted is None:
-                server_id = self.server_track_id(track_id)
-                result = cast(
-                    SegmentFilterReply,
-                    self.session_call(
-                        lambda sid: self.client.post_optional(
-                            SEGMENT_FILTER_ROUTE.format(session_id=sid), SegmentFilterRequest(track_id=server_id)
+                try:
+                    with quiet():
+                        result = cast(
+                            SegmentFilterReply,
+                            self.session_call(
+                                lambda sid: self.client.post_optional(
+                                    SEGMENT_FILTER_ROUTE.format(session_id=sid),
+                                    SegmentFilterRequest(track_id=self.server_track_id(track_id)),
+                                )
+                            ),
                         )
-                    ),
-                )
+                except RemoteError as e:
+                    raise click.ClickException(e.message) from None
                 unwanted = segment_uri_filter(result.get("unwanted") or [])
                 self._segment_filters[track_id] = unwanted
             return unwanted(segment)
@@ -1505,7 +1485,8 @@ class RemoteService(TitleSource):
         # track ids can repeat across titles, so a refusal for the last title must not carry over
         self.client_licensed.clear()
         self.deferred_refusals.clear()
-        if not (self._server_cdm or getattr(self, "_server_vault", False)) or self.local_vaults_only:
+        licensing = self.licensing
+        if licensing is None or not licensing.reads_server_keys:
             return
 
         from uuid import UUID
@@ -1515,7 +1496,7 @@ class RemoteService(TitleSource):
             return
 
         drm_type = self.server_cdm_type
-        if getattr(self, "_server_vault", False):
+        if licensing.vault_first:
             from unshackle.core.cdm.detect import cdm_system
 
             drm_type = cdm_system(self.local_cdm) or "widevine"
@@ -1588,7 +1569,7 @@ class RemoteService(TitleSource):
                 try:
                     self.license_locally(track, refusal)
                 except click.ClickException as e:
-                    if not self._server_cdm:
+                    if not licensing.keys_from_server:
                         raise
                     self.deferred_refusals[str(track.id)] = e.message
                     self.log.debug(f"{e.message}; trying the local vaults first")
@@ -1612,8 +1593,8 @@ class RemoteService(TitleSource):
             )
         cap = refusal.get("max_height")
         if cap:
-            why = f"The server CDM licenses up to {cap}p for this API key"
-        elif getattr(self, "_server_vault", False):
+            why = cap_note(cap)
+        elif self.licensing and self.licensing.vault_first:
             why = "The server vault holds no content key for this track"
         else:
             why = "The server CDM refused this track"
@@ -1648,7 +1629,7 @@ class RemoteService(TitleSource):
     @property
     def key_arrival(self) -> KeyArrival:
         """``SERVER`` when the server CDM licenses this remote session, else ``CALLBACK``: the challenge relay."""
-        return KeyArrival.SERVER if self._server_cdm else KeyArrival.CALLBACK
+        return KeyArrival.SERVER if self.expected_server_cdm else KeyArrival.CALLBACK
 
     @property
     def key_source(self) -> RemoteService:
@@ -1690,7 +1671,8 @@ class RemoteService(TitleSource):
         if title_id not in self._chapters_by_title:
             self.get_tracks(title)
         raw = self._chapters_by_title.get(title_id, [])
-        return Chapters([Chapter(ch["timestamp"], ch.get("name")) for ch in raw])
+        with malformed_answer("chapters"):
+            return build_chapters(raw)
 
     def get_widevine_license(self, *, challenge: bytes, title: Title_T, track: AnyTrack) -> bytes | str | None:
         return self.proxy_license(challenge, track, "widevine")
@@ -1706,21 +1688,30 @@ class RemoteService(TitleSource):
         track: AnyTrack,
     ) -> bytes | str | None:
         # a missing certificate is legal (services may not use one), so a failed fetch continues without one
-        resp = cast(
-            LicenseReply,
-            self.session_call(
-                lambda sid: self.client.post_optional(
-                    LICENSE_ROUTE.format(session_id=sid),
-                    LicenseRequest(
-                        track_id=self.server_track_id(track.id),
-                        challenge=base64.b64encode(challenge).decode("ascii"),
-                        drm_type="widevine",
-                        is_certificate=True,
+        try:
+            with quiet():
+                resp = cast(
+                    LicenseReply,
+                    self.session_call(
+                        lambda sid: self.client.post(
+                            LICENSE_ROUTE.format(session_id=sid),
+                            LicenseRequest(
+                                track_id=self.server_track_id(track.id),
+                                challenge=base64.b64encode(challenge).decode("ascii"),
+                                drm_type="widevine",
+                                is_certificate=True,
+                            ),
+                        )
                     ),
                 )
-            ),
-        )
-        return base64.b64decode(certificate) if (certificate := resp.get("license")) else None
+            return base64.b64decode(certificate) if (certificate := resp.get("license")) else None
+        except RemoteError as e:
+            if e.session_broke:
+                raise click.ClickException(e.message) from None
+            self.log.debug(f"No service certificate from the server: {e.message}")
+        except (TypeError, ValueError):
+            self.log.debug("The server sent a service certificate that is not Base64")
+        return None
 
     def license_track(self, track: AnyTrack, drm: Any, kid: UUID | None = None) -> dict[UUID, str] | None:
         """The content keys the server CDM licenses for ``drm`` of ``track``, or None when the server hands it to this machine.
@@ -1766,7 +1757,7 @@ class RemoteService(TitleSource):
 
     def license_file(self, track: AnyTrack) -> str:
         """The content key the server licenses for the whole-file cipher of ``track``, or raise ClickException."""
-        if self.local_vaults_only or not self._server_cdm:
+        if self.local_vaults_only or not self.expected_server_cdm:
             raise coded(
                 click.ClickException(f"Track {track.id} needs a server licence that this session does not allow"),
                 APIErrorCode.DRM_ERROR,
@@ -1793,19 +1784,19 @@ class RemoteService(TitleSource):
 
     def track_url(self, track: Track) -> str:
         """The URL that the server looks up for a track it sent with ``resolve_url``, or raise ClickException."""
-        server_id = self.server_track_id(track.id)
         try:
             with quiet():
                 resp = self.session_call(
                     lambda sid: self.client.post(
-                        SEGMENTS_ROUTE.format(session_id=sid), SegmentsRequest(track_ids=[server_id])
+                        SEGMENTS_ROUTE.format(session_id=sid),
+                        SegmentsRequest(track_ids=[self.server_track_id(track.id)]),
                     )
                 )
         except RemoteError as e:
             raise click.ClickException(e.message) from None
         finally:
             self.drain_server_logs()
-        if not (url := ((resp.get("tracks") or {}).get(server_id) or {}).get("url")):
+        if not (url := ((resp.get("tracks") or {}).get(self.server_track_id(track.id)) or {}).get("url")):
             raise click.ClickException(f"The server sent no URL for track {track.id}")
         return str(url)
 
@@ -1832,7 +1823,13 @@ class RemoteService(TitleSource):
             raise click.ClickException(e.message) from None
         finally:
             self.drain_server_logs()
-        return base64.b64decode(resp["license"])
+        try:
+            return base64.b64decode(resp["license"])
+        except (KeyError, TypeError, ValueError):
+            raise coded(
+                click.ClickException(f"The remote server sent no valid licence for track {track.id}"),
+                APIErrorCode.DRM_ERROR,
+            ) from None
 
     def close(self) -> None:
         # a long-lived serve opens many of these; the atexit hook would keep every one alive

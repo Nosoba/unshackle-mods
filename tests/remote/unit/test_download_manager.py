@@ -6,6 +6,9 @@ cleanup/serialize); they do not exercise the actual subprocess download path.
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
+from contextlib import suppress
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -21,6 +24,25 @@ pytestmark = pytest.mark.unit
 def manager() -> DownloadQueueManager:
     """Fresh manager. We never call start_workers() so no async tasks are created."""
     return DownloadQueueManager(max_concurrent_downloads=2, job_retention_hours=24)
+
+
+@pytest.fixture
+def fake_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[str], None]:
+    """Make the manager spawn a worker script with this source; it imports the unshackle under test."""
+    import os
+
+    def use(source: str) -> None:
+        worker = tmp_path / "worker.py"
+        worker.write_text(source, encoding="utf-8")
+        spawn = asyncio.create_subprocess_exec
+        env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[3])}
+
+        async def spawn_fake_worker(executable: str, *args: str, **kwargs: Any) -> Any:
+            return await spawn(executable, str(worker), *args[2:], env=env, **kwargs)
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn_fake_worker)
+
+    return use
 
 
 def test_create_job_returns_queued_job(manager: DownloadQueueManager) -> None:
@@ -154,7 +176,7 @@ def test_worker_write_result_retries_denied_replace(tmp_path: Path, monkeypatch:
     import json
     import os
 
-    from unshackle.core.api import download_worker
+    from unshackle.core.api import job_channel
 
     target = tmp_path / "progress.json"
     real_replace = os.replace
@@ -166,8 +188,8 @@ def test_worker_write_result_retries_denied_replace(tmp_path: Path, monkeypatch:
             raise PermissionError(13, "Permission denied", str(dst))
         real_replace(src, dst)
 
-    monkeypatch.setattr(download_worker.os, "replace", flaky_replace)
-    download_worker.write_result(target, {"progress": 42.0})
+    monkeypatch.setattr(job_channel.os, "replace", flaky_replace)
+    job_channel.write_json(target, {"progress": 42.0})
     assert json.loads(target.read_text(encoding="utf-8")) == {"progress": 42.0}
     assert len(attempts) == 2
 
@@ -473,9 +495,11 @@ def test_submit_input_writes_one_json_line_to_the_worker(manager: DownloadQueueM
     import io
     from types import SimpleNamespace
 
+    from unshackle.core.api.job_channel import WorkerProcess
+
     job = manager.create_job("EXAMPLE", "t")
     stdin = io.BytesIO()
-    manager._download_processes[job.job_id] = SimpleNamespace(stdin=stdin)  # type: ignore[assignment]
+    manager._workers[job.job_id] = WorkerProcess(job.job_id, SimpleNamespace(stdin=stdin), {})  # type: ignore[arg-type]
     assert manager.submit_input(job, "1234") is False
 
     job.input_prompt = "Enter PIN"
@@ -490,40 +514,23 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from unshackle.core.api import download_worker
+from unshackle.core.api import download_worker, job_channel
 from unshackle.core.console import prompt_user
 
 result_path, progress_path = Path(sys.argv[-2]), Path(sys.argv[-1])
-state = {}
-
-
-def progress(update):
-    state.update(update)
-    download_worker.write_result(progress_path, state)
-
-
-download_worker.relay_prompts(progress)
+download_worker.relay_prompts(job_channel.ProgressFile(progress_path))
 answers = [prompt_user("Enter OTP"), prompt_user("Enter OTP")]
-download_worker.write_result(result_path, {"status": "success", "output_files": answers})
+job_channel.write_result(result_path, job_channel.WorkerResult("success", answers))
 """
 
 
 async def test_a_repeated_prompt_reaches_an_event_listener(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manager: DownloadQueueManager
+    fake_worker: Callable[[str], None], manager: DownloadQueueManager
 ) -> None:
     """A re-prompt with the same text right after an answer must still publish an event."""
     import asyncio
 
-    from unshackle.core.api import download_manager
-
-    worker = tmp_path / "worker.py"
-    worker.write_text(FAKE_PROMPT_WORKER, encoding="utf-8")
-    spawn = asyncio.create_subprocess_exec
-
-    async def spawn_fake_worker(executable: str, *args: str, **kwargs: Any) -> Any:
-        return await spawn(executable, str(worker), *args[2:], **kwargs)
-
-    monkeypatch.setattr(download_manager.asyncio, "create_subprocess_exec", spawn_fake_worker)
+    fake_worker(FAKE_PROMPT_WORKER)
     job = manager.create_job("EXAMPLE", "t")
     events = manager.subscribe(job.job_id)
     run = asyncio.create_task(manager.run_download_async(job))
@@ -542,14 +549,11 @@ async def test_a_repeated_prompt_reaches_an_event_listener(
 
 
 async def test_a_notice_reaches_the_job_and_an_event_listener(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manager: DownloadQueueManager
+    fake_worker: Callable[[str], None], manager: DownloadQueueManager
 ) -> None:
     """The job carries the worker's notice while the worker waits, and drops it at the end."""
     import asyncio
 
-    from unshackle.core.api import download_manager
-
-    worker = tmp_path / "worker.py"
     # The prompt holds the worker open until the test has seen the notice.
     source = FAKE_PROMPT_WORKER.replace("import prompt_user", "import prompt_user, show_notice").replace(
         'answers = [prompt_user("Enter OTP"), prompt_user("Enter OTP")]',
@@ -557,13 +561,7 @@ async def test_a_notice_reaches_the_job_and_an_event_listener(
         'answers = [prompt_user("Continue", "https://login.example/pair")]',
     )
     assert source.count("show_notice") == 2, "FAKE_PROMPT_WORKER changed; update the replacements"
-    worker.write_text(source, encoding="utf-8")
-    spawn = asyncio.create_subprocess_exec
-
-    async def spawn_fake_worker(executable: str, *args: str, **kwargs: Any) -> Any:
-        return await spawn(executable, str(worker), *args[2:], **kwargs)
-
-    monkeypatch.setattr(download_manager.asyncio, "create_subprocess_exec", spawn_fake_worker)
+    fake_worker(source)
     job = manager.create_job("EXAMPLE", "t")
     events = manager.subscribe(job.job_id)
     run = asyncio.create_task(manager.run_download_async(job))
@@ -621,21 +619,12 @@ sys.exit(download_worker.main(["worker"] + sys.argv[1:]))
 
 
 async def test_a_failed_job_keeps_the_worker_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manager: DownloadQueueManager
+    fake_worker: Callable[[str], None], manager: DownloadQueueManager
 ) -> None:
     """The job records the worker's traceback and error, not the parent's "Worker exited" wrapper."""
     import asyncio
 
-    from unshackle.core.api import download_manager
-
-    worker = tmp_path / "worker.py"
-    worker.write_text(FAKE_FAILING_WORKER, encoding="utf-8")
-    spawn = asyncio.create_subprocess_exec
-
-    async def spawn_fake_worker(executable: str, *args: str, **kwargs: Any) -> Any:
-        return await spawn(executable, str(worker), *args[2:], **kwargs)
-
-    monkeypatch.setattr(download_manager.asyncio, "create_subprocess_exec", spawn_fake_worker)
+    fake_worker(FAKE_FAILING_WORKER)
     job = manager.create_job("EXAMPLE", "t")
     with pytest.raises(Exception, match="Worker exited"):
         await asyncio.wait_for(manager.execute_download(job), timeout=60)
@@ -677,20 +666,11 @@ sys.exit(download_worker.main(["worker"] + sys.argv[1:]))
 
 
 async def test_a_skip_written_just_before_the_worker_exits_reaches_the_job(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manager: DownloadQueueManager
+    fake_worker: Callable[[str], None], manager: DownloadQueueManager
 ) -> None:
     import asyncio
 
-    from unshackle.core.api import download_manager
-
-    worker = tmp_path / "worker.py"
-    worker.write_text(FAKE_SKIPPING_WORKER, encoding="utf-8")
-    spawn = asyncio.create_subprocess_exec
-
-    async def spawn_fake_worker(executable: str, *args: str, **kwargs: Any) -> Any:
-        return await spawn(executable, str(worker), *args[2:], **kwargs)
-
-    monkeypatch.setattr(download_manager.asyncio, "create_subprocess_exec", spawn_fake_worker)
+    fake_worker(FAKE_SKIPPING_WORKER)
     job = manager.create_job("EXAMPLE", "t")
     with pytest.raises(Exception, match="Skipped all 2 titles"):
         await asyncio.wait_for(manager.run_download_async(job), timeout=20)
@@ -808,3 +788,91 @@ def test_a_download_error_keeps_the_code_its_raiser_named(
         download_manager.perform_download("job-1", "EXAMPLE1", "t1", {})
 
     assert exc.value.error_code == (APIErrorCode.WORKER_ERROR if carrier == "none" else APIErrorCode.DRM_ERROR)
+
+
+async def _until(condition: Callable[[], bool], timeout: float = 10.0) -> None:
+    """Wait for ``condition`` with a deadline."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not condition():
+        assert loop.time() < deadline, "condition not met before the deadline"
+        await asyncio.sleep(0.01)
+
+
+@pytest.fixture
+def downloading(monkeypatch: pytest.MonkeyPatch, manager: DownloadQueueManager) -> Any:
+    """A manager whose jobs download until cancelled, with no history file written."""
+    from unshackle.core.api import download_manager
+
+    started = asyncio.Event()
+
+    async def block(job: DownloadJob) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(manager, "execute_download", block)
+    monkeypatch.setattr(download_manager, "record_job_history", lambda job: None)
+    return started
+
+
+async def test_a_cancel_of_the_worker_task_ends_it_while_a_job_downloads(
+    manager: DownloadQueueManager, downloading: Any
+) -> None:
+    worker = asyncio.create_task(manager.download_worker("w"))
+    job = manager.create_job("EXAMPLE", "t")
+    await asyncio.wait_for(downloading.wait(), timeout=10)
+
+    worker.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(worker, timeout=10)
+    assert job.status is JobStatus.CANCELLED
+    assert job.completed_time is not None
+
+
+async def test_a_cancel_of_the_job_download_keeps_the_worker_running(
+    manager: DownloadQueueManager, downloading: Any
+) -> None:
+    worker = asyncio.create_task(manager.download_worker("w"))
+    try:
+        job = manager.create_job("EXAMPLE", "t")
+        await asyncio.wait_for(downloading.wait(), timeout=10)
+        manager._active_downloads[job.job_id].cancel()
+        await _until(lambda: job.completed_time is not None)
+        assert job.status is JobStatus.CANCELLED
+        assert not worker.done()
+    finally:
+        worker.cancel()
+        with suppress(asyncio.CancelledError):
+            await worker
+
+
+async def test_shutdown_cancels_every_job_and_ends_each_stream_on_its_terminal_event(
+    manager: DownloadQueueManager, downloading: Any
+) -> None:
+    from unshackle.core.api.errors import APIError
+
+    worker = asyncio.create_task(manager.download_worker("w"))
+    running = manager.create_job("EXAMPLE", "t")
+    await asyncio.wait_for(downloading.wait(), timeout=10)
+    queued = manager.create_job("EXAMPLE", "u")
+    streams = {job.job_id: manager.subscribe(job.job_id) for job in (running, queued)}
+
+    await manager.shutdown()
+    await asyncio.wait_for(worker, timeout=10)
+    for job in (running, queued):
+        assert job.status is JobStatus.CANCELLED
+        assert job.completed_time is not None
+        events = []
+        while (item := await asyncio.wait_for(streams[job.job_id].get(), timeout=10)) is not None:
+            events.append(item["event"])
+        assert events[-1] == "cancelled"
+    with pytest.raises(APIError):
+        manager.create_job("EXAMPLE", "v")
+
+
+async def test_the_shutdown_hook_makes_no_manager(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unshackle.core.api import download_manager
+
+    monkeypatch.setattr(download_manager, "download_manager", None)
+    await download_manager.shutdown_download_manager(object())
+    assert download_manager.download_manager is None

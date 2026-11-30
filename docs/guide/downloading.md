@@ -87,7 +87,9 @@ unshackle dl -q 2160,1080,720 EXAMPLE 81234567
 !!! note "16:9 canvas matching"
     Resolution matching is by track **height** first. If no track height matches exactly,
     unshackle falls back to a 16:9-canvas match, so `-q 1080` also selects an
-    anamorphic `1920×804` track (computed as `int(width × 9 / 16)`). unshackle applies the
+    anamorphic `1920×804` track (computed as `int(width × 9 / 16)`). A padded or cropped encode
+    also matches its standard resolution, the nearest standard height within 10%, so `-q 1080`
+    selects a `2048×1088` track. unshackle applies the
     fallback to each range and codec on its own. A service that crops only its HDR10 tracks
     therefore keeps its `3840×1920` HDR10 track, even when another range has an exact
     `2160` height match.
@@ -1099,7 +1101,7 @@ operates when you set its config key:
 | OMDb | `omdb_api_key` | yes | yes, as an English name such as `Korean` | IMDb |
 | IMDb | *(no config key needed)* | yes | yes, alpha-2 such as `ko` | IMDb |
 | SIMKL | `simkl_client_id` | yes | no, it publishes a country and no language | IMDb, TMDB, TVDB |
-| AniList | *(no config key needed)* | yes | yes, worked out from the country of origin, such as `ja` | AniList |
+| AniList | *(no config key needed)* | yes | yes, worked out from the country of origin, such as `ja` | AniList, and TMDB, IMDb and TVDB from an ID map |
 
 Whatever the tag looks like, unshackle normalises it before use, so `ko`, `kor` and `Korean`
 all end up as the same language.
@@ -1114,6 +1116,10 @@ all end up as the same language.
     A service can also mark its titles as anime. For those titles unshackle tries AniList
     first. When AniList has no match, it falls through to the normal order.
 
+    A service can also name the metadata provider its catalogue resolves through. unshackle
+    tries that provider first, also before AniList for an anime title, but never adds one that
+    `metadata_providers` leaves out.
+
 Each ID goes to the providers that read that kind of ID, in
 [`metadata_providers`](../reference/configuration/misc.md#external-api-keys) order:
 
@@ -1122,14 +1128,34 @@ Each ID goes to the providers that read that kind of ID, in
   out of the box, and an OMDb API key only matters when IMDb has no answer.
 - `--tvdb` reads TVDB. It needs `tvdb_api_key`.
 - `--anilist` reads AniList, which needs no API key. It supplies the title, the year and the
-  original language, and writes an AniList tag. It knows no TMDB, IMDB or TVDB ID, so pair it
-  with `--tmdb`, `--imdb` or `--tvdb` when you want those tags as well.
+  original language, and writes an AniList tag. AniList knows no TMDB, IMDB or TVDB ID, so
+  unshackle takes them from the [anime-lists](https://github.com/Fribb/anime-lists) ID map.
+  Pair it with `--tmdb`, `--imdb` or `--tvdb` when the map has no entry for the title, or
+  a wrong one. An ID that you give always wins over the map.
 
 Give **one** of `--tmdb`, `--imdb` and `--tvdb`. You cannot combine them, because one ID
 does the job on its own: unshackle finds the other two from it and writes all three to the
 tags.
 Passing two is an error rather than a silent choice between them. `--anilist` is the exception
-and still pairs with one of the three, which is how you tag an anime title with a western ID.
+and still pairs with one of the three, which is how you set the western ID of an anime title
+yourself.
+
+!!! note "The AniList ID map"
+    An AniList match, from a search or from `--anilist`, has no TMDB, IMDb or TVDB ID. unshackle
+    then looks the AniList ID up in the anime-lists ID map. It downloads the map (about 7 MB) the
+    first time that it needs it, and keeps it in the cache for a week. When the match already has a
+    western ID that differs from the map, unshackle does not use the map. A movie takes only a TMDB movie ID, and a series takes the
+    IDs of the whole series, also for a later season. When the map cannot download, the match
+    keeps only its AniList ID.
+
+    The map also works in the other direction. A TMDB or TVDB match of an anime title has no
+    AniList ID, so unshackle looks its TMDB or TVDB ID up in the map. It does this only for an
+    anime service, or for a match whose original language is Japanese, Korean or Chinese, so
+    other downloads never download the map. One series often has an AniList entry for each season.
+    unshackle then uses the season number of each episode, and writes no AniList tag when no
+    single entry has that season. It reads the season number in the TMDB numbering and in the TVDB
+    numbering, and when the two give different entries, it writes no AniList tag. A TMDB movie ID takes only the AniList entry of that movie.
+    An AniList ID that you give with `--anilist` always wins over the map.
 
 The ID you give must have a metadata provider that can find it, so unshackle makes sure of
 that before it downloads anything. `--tmdb` without `tmdb_api_key`, or an ID whose metadata

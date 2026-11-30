@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Collection
-from difflib import SequenceMatcher
 from typing import Any
 
 import requests
 
 from unshackle.core.config import config
-from unshackle.core.providers._base import ExternalIds, MetadataProvider, MetadataResult, clean, strip_year
+from unshackle.core.providers._base import ExternalIds, MetadataProvider, MetadataResult, strip_year, title_ratio
 
 
 def primary_language(data: dict) -> str | None:
@@ -46,6 +45,12 @@ def ids_from_remote(remote_ids: list | None, tvdb_id: int | None) -> ExternalIds
     return ext
 
 
+def result_names(data: dict) -> tuple[str, ...]:
+    """The name, aliases and translated names of a TVDB search result, each once."""
+    names = [data.get("name"), *(data.get("aliases") or []), *(data.get("translations") or {}).values()]
+    return tuple(dict.fromkeys(n for n in names if isinstance(n, str) and n))
+
+
 def pick_match(results: list[dict], search_title: str, year: int | None) -> tuple[dict | None, str | None, float]:
     """The result whose title matches best, ignoring any whose year is more than a year out."""
     best: dict | None = None
@@ -55,10 +60,8 @@ def pick_match(results: list[dict], search_title: str, year: int | None) -> tupl
         result_year = parse_int(result.get("year"))
         if year and result_year and abs(result_year - year) > 1:
             continue
-        for candidate in [result.get("name"), *(result.get("aliases") or [])]:
-            if not candidate:
-                continue
-            ratio = SequenceMatcher(None, clean(search_title), clean(candidate)).ratio()
+        for candidate in result_names(result):
+            ratio = title_ratio(search_title, candidate)
             if ratio > best_ratio:
                 best, best_title, best_ratio = result, candidate, ratio
     return best, best_title, best_ratio
@@ -161,6 +164,7 @@ class TVDBProvider(MetadataProvider):
             original_language=primary_language(best),
             source="tvdb",
             raw=best,
+            names=result_names(best),
         )
 
     def fetch_extended(self, tvdb_id: int, kind: str) -> dict | None:

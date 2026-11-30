@@ -17,6 +17,7 @@ import pytest
 
 from unshackle.commands.dl import dl
 from unshackle.core import binaries
+from unshackle.core.api.job_channel import JobProgress, apply_progress
 from unshackle.core.constants import DOWNLOAD_LICENCE_ONLY
 from unshackle.core.dl_options import DEFAULT_DOWNLOAD_PARAMS
 from unshackle.core.title_source import TitleSource
@@ -99,13 +100,17 @@ def run(
     episodes: dict,
     service: FakeService | None = None,
     to_end: bool = False,
+    download: Any = None,
     **flags: Any,
 ) -> Any:
-    """Return the Selected ids, the exit code, or None for a run that completes; to_end runs past selection."""
+    """Return the Selected ids, the exit code, or None for a run that completes; to_end runs past selection.
+
+    A run to the end downloads nothing unless ``download`` stands in for ``download_tracks_in_passes``.
+    """
     if not to_end:
         monkeypatch.setattr(Tracks, "tree", lambda self, *a, **k: (_ for _ in ()).throw(Selected(self)))
     else:
-        monkeypatch.setattr("unshackle.commands.dl.download_tracks_in_passes", lambda *a, **k: None)
+        monkeypatch.setattr("unshackle.commands.dl.download_tracks_in_passes", download or (lambda *a, **k: None))
     monkeypatch.setattr("unshackle.core.providers.search_metadata", lambda *a, **k: None)
     cmd = Harness.__new__(Harness)
     cmd.log = logging.getLogger("test_kind_only")
@@ -192,6 +197,10 @@ def test_skip_missing_skips_the_title_and_reports_it(
     assert ids == {"video": ["v"], "audio": ["a"], "subs": ["s"]}
     assert "Skipping Show S01E01: Required audio language(s) not found: ko" in caplog.text
     assert {"skipped_titles": [{"title": "Show S01E01", "reason": "Required audio language(s) not found: ko"}]} in sink
+    state = JobProgress()
+    for event in sink:
+        apply_progress(state, event)
+    assert state.title == "Show"
 
 
 def test_skip_missing_skips_a_filter_miss_and_continues(

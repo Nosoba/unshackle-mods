@@ -63,7 +63,6 @@ dependencies = [
     "wasmtime>=41.0.0",
     "rnet>=2.4.2,<3",
     "mutagen>=1.47.0,<2",
-    "defusedxml>=0.7.1,<0.8",
     "rich-click>=1.9.8,<2",
     "tldextract>=5.3.2",
     "xmltodict>=1.0.4",

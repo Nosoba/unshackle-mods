@@ -110,6 +110,7 @@ FULLWIDTH_REPLACEMENTS = {
 
 RESOLUTION_TIERS = (4320, 2160, 1440, 1080, 720, 576, 540, 480, 360, 240)
 
+
 def standard_resolution(width: int | None, height: int | None) -> int | None:
     """The resolution a release name uses: the nearest standard height within 10%, from the short side or a 16:9 width.
 
@@ -143,9 +144,9 @@ def sanitize_filename(filename: str, spacer: str = ".", unicode: bool | None = N
     for one call instead of the config value. The name goes to NFC first, so
     composed and decomposed spellings of a title give the same name.
 
-    When ``unicode_filenames`` is on, the characters Windows forbids in a path are
-    swapped for their fullwidth twins so the title stays readable, and
-    ``filename_replacements`` is applied on top of those swaps.
+    ``filename_replacements`` applies to the original text before sanitising.
+    When ``unicode_filenames`` is on, the remaining forbidden characters are
+    swapped for their fullwidth twins.
     """
     if filename is None:
         return ""
@@ -153,9 +154,9 @@ def sanitize_filename(filename: str, spacer: str = ".", unicode: bool | None = N
     filename = str(filename)
     filename = unicodedata.normalize("NFC", filename)
 
-    # The two knobs are independent: the `unicode` argument only decides whether this
-    # call transliterates, while the config value decides whether the title is kept in
-    # its original characters with the fullwidth swaps applied.
+    for old, new in config.filename_replacements.items():
+        word = any(c.isalnum() for c in new) and not any(c.isalnum() for c in old)
+        filename = filename.replace(old, f" {new} " if word else new)
     if not (config.unicode_filenames if unicode is None else unicode):
         filename = unidecode(filename)
         filename = re.sub(r"\[\(+", "[", filename)
@@ -165,7 +166,7 @@ def sanitize_filename(filename: str, spacer: str = ".", unicode: bool | None = N
     if config.unicode_filenames:
         # the title is kept as-is, so the characters Windows rejects are remapped to
         # their fullwidth twins instead of being stripped out of the title
-        for char, replacement in {**FULLWIDTH_REPLACEMENTS, **config.filename_replacements}.items():
+        for char, replacement in FULLWIDTH_REPLACEMENTS.items():
             filename = filename.replace(char, replacement)
     else:
         filename = filename.replace("/", " & ").replace(";", " & ")  # e.g. multi-episode filenames
@@ -173,7 +174,7 @@ def sanitize_filename(filename: str, spacer: str = ".", unicode: bool | None = N
         filename = re.sub(r" - ", spacer, filename)  # title separators to spacer (avoids .-. pattern)
     filename = re.sub(r"[:; ]", spacer, filename)
     if not config.unicode_filenames:
-        filename = re.sub(r"[\\*!?¿,'\"" "<>|$#~]", "", filename)
+        filename = re.sub(r"[\\*!?¿,'\"<>|$#~]", "", filename)
     filename = re.sub(rf"[{spacer}]{{2,}}", spacer, filename)  # remove extra neighbouring (spacer)s
     filename = filename.strip(" .")  # strip leading and trailing spaces and dots for OS path safety
 

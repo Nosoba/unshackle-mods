@@ -9,20 +9,19 @@ from typing import Any
 import click
 from aiohttp import web
 
-from unshackle.core.api import handlers
+from unshackle.core.api import handlers, licence_cap
 from unshackle.core.api.download_manager import plan_keys, stamped_keys
 from unshackle.core.api.errors import APIError
 from unshackle.core.config import config
-from unshackle.core.dl_options import DEFAULT_DOWNLOAD_PARAMS, DL_OPTION_API_NAMES
+from unshackle.core.dl_options import DEFAULT_DOWNLOAD_PARAMS, DL_OPTION_ALIASES, DL_OPTION_API_NAMES
 from unshackle.core.remote_protocol import APIErrorCode
-from unshackle.core.run_plan import PlanError, api_plan
+from unshackle.core.run_plan import PlanError, api_plan, cast_plan
 from unshackle.core.services import ROUTING_PARAMS, Services
-from unshackle.core.utils.collections import as_list, ci_get
-from unshackle.core.utils.service_params import service_options
+from unshackle.core.utils.collections import ci_get
 
 ENVELOPE_KEYS = ("service", "title_id", "owner_key")
 log = logging.getLogger("api")
-SERVER_STAMPS = ("client_keys", "server_proxy")
+SERVER_STAMPS = ("client_keys", "server_proxy", "local_proxy")
 LANGUAGE_LIST_KEYS = (
     "lang",
     "v_lang",
@@ -82,10 +81,13 @@ def job_spec(data: dict[str, Any], server: str | None, request: web.Request | No
     sent = {k: v for k, v in data.items() if k not in ENVELOPE_KEYS}
     serve_defaults = {k: v for k, v in (config.serve or {}).items() if k in DEFAULT_DOWNLOAD_PARAMS and v is not None}
     # A relayed job gets no local service overrides, so none of its keys may count as defaults.
+    service_defaults = {} if server else service_dl_defaults(service)
+    check_defaults("serve", serve_defaults, {**service_defaults, **sent}, data)
+    check_defaults(f"services.{service}.dl", service_defaults, sent, data)
     params = {
         **DEFAULT_DOWNLOAD_PARAMS,
         **serve_defaults,
-        **({} if server else service_dl_defaults(service)),
+        **service_defaults,
         **sent,
         "client_keys": sorted(sent),
     }
@@ -97,10 +99,13 @@ def job_spec(data: dict[str, Any], server: str | None, request: web.Request | No
     # when the worker builds the service. A remote service applies its own on the remote server.
     cli_params = None if server else getattr(getattr(Services.load(service), "cli", None), "params", None)
     if cli_params is not None:
-        options = service_options(data, {param.name for param in cli_params}, handlers.DL_TRANSPORT_KEYS)
+        options, ignored = handlers.requested_service_options(data, cli_params, handlers.DL_TRANSPORT_KEYS)
         handlers.cast_or_refuse(cli_params, click.Context(click.Command(service)), options)
+        handlers.warn_ignored(ignored)
         params["service_params"] = options
-    params["server_proxy"] = handlers.request_policy(request).allows("server_proxy")
+    policy = handlers.request_policy(request)
+    params["server_proxy"] = policy.allows("server_proxy")
+    params["local_proxy"] = policy.local_proxy
     return JobSpec(service, data["title_id"], params)
 
 
@@ -148,11 +153,6 @@ def check_parameters(data: dict[str, Any]) -> dict[str, Any]:
             raise invalid("output_dir must be a path under the server's downloads directory.", data)
         checked["output_dir"] = str(target)
 
-    if data.get("all_drm") and data.get("cdm"):
-        raise invalid(
-            "all_drm needs a CDM for each DRM system, so it cannot be used with cdm, which selects one device.", data
-        )
-
     for name in POSITIVE_INT_KEYS:
         value = data.get(name)
         if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value <= 0):
@@ -160,7 +160,7 @@ def check_parameters(data: dict[str, Any]) -> dict[str, Any]:
 
     if data.get("quality") is not None:
         try:
-            handlers.requested_heights(data["quality"])
+            licence_cap.requested_heights(data["quality"])
         except APIError as e:
             raise invalid(e.message, data) from None
 
@@ -184,10 +184,32 @@ def check_parameters(data: dict[str, Any]) -> dict[str, Any]:
     return checked
 
 
+def check_defaults(source: str, defaults: dict[str, Any], overrides: dict[str, Any], data: dict[str, Any]) -> None:
+    """INVALID_PARAMETERS, prefixed with the config block ``source``, for a default that a request body could not send.
+
+    Only the defaults that ``overrides`` does not replace are read, as click reads a default only for an option not
+    given. They are read as dl casts them, so a value in the CLI form of the config (``lang: en``) passes. The
+    operator's ``output_dir`` and ``profile`` are not held to the client rules.
+    """
+    used = {k: v for k, v in defaults.items() if k not in overrides and k not in ("output_dir", "profile")}
+    if not used:
+        return
+    try:
+        cast = cast_plan(used, ()).params
+        check_parameters({k: cast[DL_OPTION_ALIASES.get(k, k)] for k in used})
+    except (PlanError, APIError) as e:
+        raise invalid(f"{source}: {e.message}", data) from None
+
+
 def check_plan(params: dict[str, Any]) -> None:
-    """INVALID_PARAMETERS when dl would refuse the job's merged parameters, as the worker plans them."""
+    """INVALID_PARAMETERS when dl would refuse the job's merged parameters, as the worker plans them, or when they
+    pair ``all_drm`` with a ``cdm``."""
     from unshackle.commands.dl import subtitle_look
 
+    if params.get("all_drm") and params.get("cdm"):
+        raise invalid(
+            "all_drm needs a CDM for each DRM system, so it cannot be used with cdm, which selects one device.", params
+        )
     try:
         plan = api_plan(params, plan_keys(params)).params
     except PlanError as e:
@@ -220,16 +242,7 @@ def enforce_download_gates(params: dict[str, Any], request: web.Request | None =
             APIErrorCode.FORBIDDEN,
             "Download jobs run on the server's own device config, and this API key has its own for this service",
         )
-    cap = policy.max_height(service)
-    if cap is not None:
-        capped = f"Download jobs license with the server CDM, up to {cap}p for this API key"
-        wanted = handlers.requested_height(params.get("quality"))
-        if wanted is None or wanted > cap:
-            raise handlers.capped_error(f"{capped}: pass a quality", cap)
-        if params.get("best_available"):
-            raise handlers.capped_error(f"{capped}: drop best_available", cap)
-        if any(str(getattr(r, "value", r)).upper() == "HYBRID" for r in as_list(params.get("range") or [])):
-            raise handlers.capped_error(f"{capped}: drop HYBRID", cap)
+    licence_cap.check_job(policy.max_height(service), params)
 
     if params.get("proxy_download") is not None and not isinstance(params["proxy_download"], str):
         raise APIError(APIErrorCode.INVALID_INPUT, "proxy_download must be a string.")
@@ -263,6 +276,20 @@ def enforce_download_gates(params: dict[str, Any], request: web.Request | None =
         "allow_job_credentials"
     ):
         raise APIError(APIErrorCode.FORBIDDEN, "Per-request credentials are not permitted for API downloads.")
+
+
+def check_job_start(service: str, params: dict[str, Any]) -> None:
+    """INVALID_PROXY when a queued job's proxy now reaches the server's own network.
+
+    Admission resolved the proxy host when the client submitted the job, so the job runs the same check again when it
+    starts. The ``local_proxy`` stamp keeps the API key's right of admission, which a later config reload cannot widen.
+    """
+    if params.get("no_proxy") or params.get("local_proxy"):
+        return
+    for key in ("proxy", "proxy_download"):
+        value = params.get(key)
+        if isinstance(value, str) and (refusal := handlers.local_proxy_refusal(value)):
+            raise APIError(APIErrorCode.INVALID_PROXY, refusal, details={"service": service})
 
 
 def service_dl_defaults(service: str) -> dict[str, Any]:

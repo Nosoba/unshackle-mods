@@ -6,6 +6,7 @@ identical with no segment directory left behind, and the rolling run must report
 phase (the post-download run must). A second HLS case with a discontinuity checks that an
 ineligible playlist keeps the post-download merge and still produces the same bytes. The shared
 download, rolling merge and decrypt hand-off are tested on their own in test_segment_pipeline.
+The last test runs Track.download for each descriptor and counts the TRACK_DOWNLOADED events.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from concurrent.futures import Future
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
@@ -30,12 +32,14 @@ from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_CANCELLED
 from unshackle.core.drm import ClearKeyCENC, MonaLisa, Widevine
 from unshackle.core.drm import cenc as cenc_module
+from unshackle.core.events import events
 from unshackle.core.manifests import DASH, HLS, ISM
 from unshackle.core.manifests import dash as dash_module
 from unshackle.core.manifests import hls as hls_module
 from unshackle.core.manifests import segment_pipeline
 from unshackle.core.manifests.ism_init import PIFF_SENC_UUID
 from unshackle.core.tracks import Video
+from unshackle.core.tracks import track as track_module
 from unshackle.core.tracks.track import DownloadContext
 
 INIT = bytes(range(100))
@@ -217,13 +221,15 @@ class FakeDRM:
 class FakeSegmentDecrypter:
     """Per-segment decryption that hands each segment straight back, with a fixed decrypted init."""
 
+    track_keys: list[str] = []
+
     def __init__(self, drm, init_content, workdir, max_workers):
         self.submitted: list = []
 
     def init_bytes(self) -> bytes:
         return DECRYPTED_INIT
 
-    def submit(self, segment) -> Future:
+    def submit(self, segment, output) -> Future:
         self.submitted.append(segment)
         future: Future = Future()
         future.set_result(segment)
@@ -236,20 +242,22 @@ class FakeSegmentDecrypter:
         pass
 
 
-def no_decrypt(monkeypatch) -> list[tuple[object, bool]]:
+def no_decrypt(monkeypatch, mark: bytes = b"") -> list[tuple[object, bool]]:
     """Stub the decrypt step and its check, and return the (drm, decrypt) of each decrypt call.
 
-    The merged file is compared byte for byte. The pipeline decrypts a merged track; HLS itself
-    decrypts each key range of a post-download merge.
+    The merged file is compared byte for byte; the stub puts `mark` in front of it. The pipeline decrypts
+    a merged track; HLS itself decrypts each key range of a post-download merge.
     """
     calls: list[tuple[object, bool]] = []
 
     def decrypt_track(drm, path, licence=None, track_kid=None, decrypt=True, track=None):
         calls.append((drm, decrypt))
+        if mark:
+            path.write_bytes(mark + path.read_bytes())
 
     for module in (segment_pipeline, hls_module):
         monkeypatch.setattr(module, "decrypt_track", decrypt_track)
-        monkeypatch.setattr(module, "assert_fragments_decrypted", lambda *a, **kw: None)
+    monkeypatch.setattr(segment_pipeline, "assert_fragments_decrypted", lambda *a, **kw: None)
     return calls
 
 
@@ -419,11 +427,8 @@ def test_each_manifest_kind_licenses_through_the_licence_step(server, tmp_path, 
     def licence(drm, track_kid=None):
         licensed.append((drm, track_kid))
 
-    if kind == "url":
-        track = Video(url=f"{base(server)}init.mp4", language="en", descriptor=Video.Descriptor.URL, drm=[drm])
-    else:
-        track = {"dash": dash_track, "hls": lambda srv: hls_track(srv, False), "ism": ism_track}[kind](server)
-        track.drm = [drm]
+    track = make_track(server, kind, encrypted=False)
+    track.drm = [drm]
     ctx = make_ctx(tmp_path, f"{kind}.mp4")
     ctx.license_widevine = licence
     monkeypatch.setattr(constants.DOWNLOAD_LICENCE_ONLY, "is_set", lambda: True)
@@ -444,3 +449,142 @@ def test_each_manifest_kind_licenses_through_the_licence_step(server, tmp_path, 
         ("url", "ClearKeyCENC"): [(drm, None)],
     }
     assert licensed == expected[(kind, system)]
+
+
+MARK = b"clear:"
+
+
+def make_track(srv, kind: str, encrypted: bool):
+    if kind == "url":
+        track = Video(url=f"{base(srv)}init.mp4", language="en", descriptor=Video.Descriptor.URL)
+    elif kind == "ism":
+        if encrypted:
+            for i, part in enumerate(PIFF_PARTS):
+                srv.routes[f"/x.ism/part{i}.m4s"] = part
+        track = ism_track(srv)
+    elif kind == "hls":
+        track = hls_track(srv, False)
+    else:
+        track = dash_track(srv)
+    if encrypted:
+        track.drm = [widevine()]
+    return track
+
+
+@pytest.mark.parametrize("encrypted", [False, True], ids=["clear", "drm"])
+@pytest.mark.parametrize(
+    "kind, merge_segments",
+    [("dash", False), ("dash", True), ("hls", False), ("hls", True), ("ism", False), ("ism", True), ("url", False)],
+    ids=["dash-post-merge", "dash-rolling", "hls-post-merge", "hls-rolling", "ism-post-merge", "ism-rolling", "url"],
+)
+def test_track_downloaded_fires_once_on_the_decrypted_file(
+    server, tmp_path, monkeypatch, kind, merge_segments, encrypted
+):
+    monkeypatch.setattr(config.directories, "temp", tmp_path)
+    monkeypatch.setattr(config, "merge_segments", merge_segments)
+    monkeypatch.setattr(track_module.Track, "get_key_id", lambda *a, **kw: None)
+    no_decrypt(monkeypatch, mark=MARK)
+    order: list[str] = []
+    downloaded: list[tuple[object, bytes]] = []
+
+    def on_downloaded(track):
+        order.append("downloaded")
+        downloaded.append((track.drm, track.path.read_bytes()[: len(MARK)]))
+
+    def on_decrypted(track, drm, segment):
+        order.append("decrypted")
+
+    events.subscribe(events.Types.TRACK_DOWNLOADED, on_downloaded)
+    events.subscribe(events.Types.TRACK_DECRYPTED, on_decrypted)
+    try:
+        make_track(server, kind, encrypted).download(
+            requests.Session(), partial(lambda *a, **kw: None), progress=partial(lambda **kw: None)
+        )
+    finally:
+        events.unsubscribe(events.Types.TRACK_DOWNLOADED, on_downloaded)
+        events.unsubscribe(events.Types.TRACK_DECRYPTED, on_decrypted)
+
+    assert order.count("downloaded") == 1 and order[-1] == "downloaded"
+    drm, head = downloaded[0]
+    assert not drm
+    assert (head == MARK) == encrypted
+
+
+@pytest.mark.parametrize(
+    "kind, merge_segments",
+    [("dash", True), ("hls", False), ("hls", True), ("ism", True), ("url", False)],
+    ids=["dash", "hls-post-merge", "hls-rolling", "ism", "url"],
+)
+def test_a_service_sample_decrypt_runs_before_track_downloaded(server, tmp_path, monkeypatch, kind, merge_segments):
+    monkeypatch.setattr(config.directories, "temp", tmp_path)
+    monkeypatch.setattr(config, "merge_segments", merge_segments)
+    monkeypatch.setattr(segment_pipeline, "assert_fragments_decrypted", lambda *a, **kw: None)
+    entries: list[int] = []
+
+    def decrypt_file(path, key_for):
+        entries.append(key_for(None, SimpleNamespace(index=1)))
+        path.write_bytes(MARK + path.read_bytes())
+
+    monkeypatch.setattr(segment_pipeline.cbcs, "decrypt_file", decrypt_file)
+    order: list[tuple[str, object]] = []
+
+    def downloaded(track):
+        order.append(("downloaded", track.path.read_bytes()[: len(MARK)]))
+
+    def decrypted(track, drm, segment):
+        order.append(("decrypted", drm))
+
+    events.subscribe(events.Types.TRACK_DOWNLOADED, downloaded)
+    events.subscribe(events.Types.TRACK_DECRYPTED, decrypted)
+    try:
+        make_track(server, kind, encrypted=False).download(
+            requests.Session(),
+            partial(lambda *a, **kw: None),
+            progress=partial(lambda **kw: None),
+            sample_decrypter=lambda entry: f"key{entry}",
+        )
+    finally:
+        events.unsubscribe(events.Types.TRACK_DOWNLOADED, downloaded)
+        events.unsubscribe(events.Types.TRACK_DECRYPTED, decrypted)
+
+    assert entries == ["key1"]
+    assert order == [("decrypted", None), ("downloaded", MARK)]
+
+
+def test_a_url_track_decrypts_with_its_track_kid(server, tmp_path, monkeypatch):
+    monkeypatch.setattr(config.directories, "temp", tmp_path)
+    monkeypatch.setattr(track_module.Track, "get_key_id", lambda *a, **kw: KID)
+    monkeypatch.setattr(segment_pipeline, "assert_fragments_decrypted", lambda *a, **kw: None)
+    kids: list[UUID | None] = []
+
+    def decrypt_track(drm, path, licence=None, track_kid=None, decrypt=True, track=None):
+        kids.append(track_kid)
+
+    monkeypatch.setattr(segment_pipeline, "decrypt_track", decrypt_track)
+    make_track(server, "url", encrypted=True).download(
+        requests.Session(), partial(lambda *a, **kw: None), progress=partial(lambda **kw: None)
+    )
+
+    assert kids == [KID]
+
+
+@pytest.mark.parametrize("kind", ["dash", "hls", "ism", "url"])
+def test_a_failing_track_downloaded_hook_fails_the_track_and_removes_its_file(server, tmp_path, monkeypatch, kind):
+    monkeypatch.setattr(config.directories, "temp", tmp_path)
+    ctx = make_ctx(tmp_path, "unused")
+
+    def reject(track):
+        raise ValueError("EXAMPLE rejected the track")
+
+    events.subscribe(events.Types.TRACK_DOWNLOADED, reject)
+    try:
+        with pytest.raises(ValueError, match="EXAMPLE rejected the track"):
+            make_track(server, kind, encrypted=False).download(
+                requests.Session(), partial(lambda *a, **kw: None), progress=ctx.progress
+            )
+    finally:
+        events.unsubscribe(events.Types.TRACK_DOWNLOADED, reject)
+
+    assert DOWNLOAD_CANCELLED.is_set()
+    assert ctx.statuses[-1] == "[red]FAILED"
+    assert not list(tmp_path.glob("Video_*")) and not list(tmp_path.glob("Audio_*"))

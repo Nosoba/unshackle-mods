@@ -13,7 +13,9 @@ from aiohttp_swagger3 import SwaggerDocs, SwaggerInfo, SwaggerUiSettings
 
 from unshackle.core import __code_hash__, __version__
 from unshackle.core import services as services_module
+from unshackle.core.api.download_manager import shutdown_download_manager
 from unshackle.core.api.errors import APIError, build_error_response, categorize_exception, handle_api_exception
+from unshackle.core.api.events import close_event_streams
 from unshackle.core.api.handlers import (
     CORS_HEADERS,
     DASHBOARD_EVENTS_ROUTE,
@@ -640,6 +642,9 @@ async def search(request: web.Request) -> web.Response:
               no_proxy:
                 type: boolean
                 description: Force disable all proxy use (default - false)
+              dl_params:
+                type: object
+                description: The dl track selection, in the same form as on `/api/session/create`.
               credentials:
                 type: object
                 additionalProperties: true
@@ -1185,7 +1190,7 @@ async def download(request: web.Request) -> web.Response:
                 oneOf:
                   - type: integer
                   - type: string
-                description: AniList ID for tagging instead of a title search, or a MyAnimeList ID as the string mal:21. Combines with one of tmdb_id, imdb_id and tvdb_id, which AniList does not know (default - None)
+                description: AniList ID for tagging instead of a title search, or a MyAnimeList ID as the string mal:21. Combines with one of tmdb_id, imdb_id and tvdb_id, which wins over the IDs mapped from AniList (default - None)
               enrich:
                 type: boolean
                 description: Overwrite show title, year and original language with the external source's. Requires one of tmdb_id, imdb_id, tvdb_id or anilist_id (default - false)
@@ -2196,8 +2201,8 @@ async def session_create(request: web.Request) -> web.Response:
                 type: object
                 description: |
                   The dl track selection. The service reads it from ctx.parent.params, never as
-                  service options. An absent or malformed value gets the dl default, and the
-                  server drops an unknown codec name.
+                  service options. An absent value gets the dl default; a malformed value or an
+                  unknown codec name is refused with INVALID_PARAMETERS.
                 properties:
                   lang:
                     type: array
@@ -2451,6 +2456,7 @@ async def session_tracks(request: web.Request) -> web.Response:
 
 
 @api_handler
+@heartbeat
 @categorized
 async def session_segments(request: web.Request) -> web.Response:
     """
@@ -2480,7 +2486,10 @@ async def session_segments(request: web.Request) -> web.Response:
                 description: List of track IDs to get segment URLs for
     responses:
       '200':
-        description: Segment URLs and DRM info for each track
+        description: >-
+          Segment URLs and DRM info for each track.
+          After 30 s the route sends 200 and a newline every 30 s. A failure after that time
+          arrives as the error body with status 200.
       '404':
         description: Remote session or track not found
     """
@@ -3768,6 +3777,8 @@ def setup_routes(
     app.on_response_prepare.append(generic_server_header)
     app.on_shutdown.append(close_tunnels)
     app.on_shutdown.append(close_channels)
+    app.on_shutdown.append(shutdown_download_manager)
+    app.on_shutdown.append(close_event_streams)
 
 
 async def generic_server_header(request: web.Request, response: web.StreamResponse) -> None:

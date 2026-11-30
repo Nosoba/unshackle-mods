@@ -85,7 +85,7 @@ def test_enrich_resolves_the_given_ids_and_sets_the_metadata_on_each_title(monke
     metadata = TitleMetadata(tmdb_id=5, imdb_id="tt1", cache=CACHE, anime=True)
     titles = metadata.prepare(Series([episode(1, 1), episode(1, 2)]), enrich=True, tvdb_order="", continuous=False)
 
-    assert calls.resolved == [((), {**ids(5, "tt1"), **CACHE_KWARGS, "kind": "tv", "anime": True})]
+    assert calls.resolved == [((), {**ids(5, "tt1"), **CACHE_KWARGS, "kind": "tv", "anime": True, "prefer": None})]
     assert [(t.title, t.year, str(t.language)) for t in titles] == [
         ("Real Name", 1999, "ko"),
         ("Real Name", 1999, "ko"),
@@ -121,14 +121,16 @@ def test_the_tvdb_order_resolves_a_tvdb_id_and_keeps_it_for_the_tags(monkeypatch
     metadata = TitleMetadata(tmdb_id=5, cache=CACHE)
     titles = metadata.prepare(Series([episode(1, 1), episode(1, 2)]), enrich=False, tvdb_order="dvd", continuous=True)
 
-    assert calls.resolved == [((), {**ids(5), **CACHE_KWARGS, "title": "The Show", "year": None, "kind": "tv"})]
+    assert calls.resolved == [
+        ((), {**ids(5), **CACHE_KWARGS, "title": "The Show", "year": None, "kind": "tv", "prefer": None})
+    ]
     assert metadata.tvdb_id == 73871
     assert [(t.season, t.number) for t in titles] == [(2, 1), (2, 2)]
 
 
 def test_a_series_is_searched_once_and_each_title_fetches_its_external_ids(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = Providers(monkeypatch, found(title="The Show"))
-    monkeypatch.setattr(providers, "fuzzy_match", lambda a, b: a == b)
+    monkeypatch.setattr(providers, "result_matches", lambda result, title: result.title == title)
     metadata = TitleMetadata(cache=CACHE)
     metadata.search(episode(1, 1))
     metadata.search(episode(1, 2))
@@ -141,10 +143,17 @@ def test_a_series_is_searched_once_and_each_title_fetches_its_external_ids(monke
 
 def test_a_search_that_matches_another_show_sets_no_id(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = Providers(monkeypatch, found(title="Another Show"))
-    monkeypatch.setattr(providers, "fuzzy_match", lambda a, b: a == b)
+    monkeypatch.setattr(providers, "result_matches", lambda result, title: result.title == title)
     metadata = TitleMetadata()
     metadata.search(episode(1, 1))
     assert (metadata.tmdb_id, metadata.searched, calls.fetched) == (None, True, [])
+
+
+def test_a_search_matches_on_another_name_of_the_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    Providers(monkeypatch, found(title="Another Show", names=("Another Show", "The Show")))
+    metadata = TitleMetadata()
+    metadata.search(episode(1, 1))
+    assert metadata.tmdb_id == 1396
 
 
 def test_a_given_tmdb_id_is_kept(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -224,10 +233,23 @@ def test_enrich_fills_the_air_dates_of_a_daily_series(monkeypatch: pytest.Monkey
 
 def test_a_listing_prints_the_search_match(monkeypatch: pytest.MonkeyPatch) -> None:
     Providers(monkeypatch, found(title="The Show"))
-    monkeypatch.setattr(providers, "fuzzy_match", lambda a, b: a == b)
+    monkeypatch.setattr(providers, "result_matches", lambda result, title: result.title == title)
     with console.capture() as captured:
         TitleMetadata().search(episode(1, 1), listing=True)
     assert "Search -> The Show (ID 1396)" in captured.get()
+
+
+def test_an_anilist_search_hit_keeps_its_anilist_id_for_the_tags(monkeypatch: pytest.MonkeyPatch) -> None:
+    hit = MetadataResult(
+        title="The Show", external_ids=ExternalIds(tmdb_id=37854, tmdb_kind="tv", anilist_id=21), source="anilist"
+    )
+    Providers(monkeypatch, hit)
+    monkeypatch.setattr(providers, "result_matches", lambda result, title: result.title == title)
+    metadata = TitleMetadata()
+    with console.capture() as captured:
+        metadata.search(episode(1, 1), listing=True)
+    assert (metadata.tmdb_id, metadata.anilist_id) == (37854, 21)
+    assert "Search -> The Show (ID 37854)" in captured.get()
 
 
 def test_a_listing_with_no_movie_match_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -241,3 +263,39 @@ def test_a_movie_fetches_the_movie_external_ids(monkeypatch: pytest.MonkeyPatch)
     calls = Providers(monkeypatch, None)
     TitleMetadata(tmdb_id=5, cache=CACHE).search(movie())
     assert calls.fetched == [(5, "movie", *CACHE)]
+
+
+def test_the_service_provider_reaches_every_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = Providers(monkeypatch, found(tvdb_id=73871), FakeTvdb({(1, 1): (1, 1, None)}))
+    TitleMetadata(metadata_provider="tmdb").prepare(
+        Series([episode(1, 1)]), enrich=True, tvdb_order="dvd", continuous=False
+    )
+    TitleMetadata(metadata_provider="tmdb").search(episode(1, 1), listing=True)
+    TitleMetadata(metadata_provider="tmdb").search(movie(), listing=True)
+
+    assert len(calls.resolved) == 4
+    assert [kwargs["prefer"] for _, kwargs in calls.resolved] == ["tmdb"] * 4
+
+
+def test_a_title_overrides_the_service_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = Providers(monkeypatch, None)
+    ep = episode(1, 1)
+    ep.metadata_provider = "tvdb"
+    TitleMetadata(metadata_provider="tmdb").search(ep, listing=True)
+
+    assert calls.resolved[0][1]["prefer"] == "tvdb"
+
+
+def test_an_empty_title_provider_keeps_the_configured_order() -> None:
+    ep = episode(1, 1)
+    ep.metadata_provider = ""
+    assert TitleMetadata(metadata_provider="tmdb").provider_hint(ep) == ""
+
+
+def test_a_per_title_anime_flag_keeps_the_service_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = Providers(monkeypatch, None)
+    ep = episode(1, 1)
+    ep.anime = True
+    TitleMetadata(metadata_provider="tmdb").search(ep, listing=True)
+
+    assert (calls.resolved[0][1]["anime"], calls.resolved[0][1]["prefer"]) == (True, "tmdb")

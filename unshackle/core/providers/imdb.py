@@ -2,11 +2,17 @@ from __future__ import annotations
 
 import hashlib
 import json
-from difflib import SequenceMatcher
 
 import requests
 
-from unshackle.core.providers._base import ExternalIds, MetadataProvider, MetadataResult, clean, fuzzy_match
+from unshackle.core.providers._base import (
+    ExternalIds,
+    MetadataProvider,
+    MetadataResult,
+    best_ratio,
+    result_matches,
+    strip_year,
+)
 
 GRAPHQL_URL = "https://caching.graphql.imdb.com/"
 
@@ -40,18 +46,25 @@ def primary_language(data: dict) -> str | None:
     return langs[0].get("id") if langs else None
 
 
+def node_names(node: dict) -> tuple[str, ...]:
+    """The display title, then the original title, of an IMDb title node."""
+    names = ((node.get("titleText") or {}).get("text"), (node.get("originalTitleText") or {}).get("text"))
+    return tuple(n for n in names if n)
+
+
 def title_to_result(node: dict, kind: str) -> MetadataResult | None:
-    title = (node.get("titleText") or {}).get("text") or (node.get("originalTitleText") or {}).get("text")
-    if not title:
+    names = node_names(node)
+    if not names:
         return None
     return MetadataResult(
-        title=title,
+        title=names[0],
         year=(node.get("releaseYear") or {}).get("year"),
         kind=kind,
         external_ids=ExternalIds(imdb_id=node.get("id")),
         original_language=primary_language(node),
         source="imdb",
         raw=node,
+        names=names,
     )
 
 
@@ -93,19 +106,31 @@ class IMDBProvider(MetadataProvider):
         return body.get("data")
 
     def search(self, title: str, year: int | None, kind: str) -> MetadataResult | None:
-        self.log.debug("Searching IMDb for %r (%s, %s)", title, kind, year)
+        """Find a title released in `year`, then on a miss the one title of that name released in or before it.
 
-        constraints = [f'titleTextConstraint: {{searchTerm: "{escape_graphql(title)}"}}']
+        A service can give the year of a later season, which is after the year that IMDb lists for the series.
+        """
+        search_title = strip_year(title, year) if year else title
+        self.log.debug("Searching IMDb for %r (%s, %s)", search_title, kind, year)
+        result = self.search_range(title, search_title, kind, year)
+        if not result and year:
+            result = self.search_range(title, search_title, kind, year, wide=True)
+        return result
+
+    def search_range(
+        self, title: str, search_title: str, kind: str, year: int | None, wide: bool = False
+    ) -> MetadataResult | None:
+        constraints = [f'titleTextConstraint: {{searchTerm: "{escape_graphql(search_title)}"}}']
         if year:
-            constraints.append(
-                f'releaseDateConstraint: {{releaseDateRange: {{start: "{year}-01-01", end: "{year}-12-31"}}}}'
-            )
+            start = "" if wide else f'start: "{year}-01-01", '
+            constraints.append(f'releaseDateConstraint: {{releaseDateRange: {{{start}end: "{year}-12-31"}}}}')
         types = KIND_TO_TYPES.get(kind)
         if types:
             constraints.append(f"titleTypeConstraint: {{anyTitleTypeIds: {json.dumps(types)}}}")
 
+        first = 10 if wide else 5
         query = (
-            f"query UnshackleTitleSearch {{ advancedTitleSearch(first: 5, constraints: {{{', '.join(constraints)}}}) "
+            f"query UnshackleTitleSearch {{ advancedTitleSearch(first: {first}, constraints: {{{', '.join(constraints)}}}) "
             f"{{ edges {{ node {{ title {{ {TITLE_FIELDS} }} }} }} }} }}"
         )
 
@@ -113,12 +138,16 @@ class IMDBProvider(MetadataProvider):
         edges = ((data or {}).get("advancedTitleSearch") or {}).get("edges") or []
         nodes = [edge["node"]["title"] for edge in edges if (edge.get("node") or {}).get("title")]
         if not nodes:
-            self.log.debug("IMDb returned no results for %r", title)
+            self.log.debug("IMDb returned no results for %r (%s, wide %s)", search_title, year, wide)
             return None
 
-        best = max(nodes, key=lambda n: match_ratio(n, title))
-        result = title_to_result(best, kind)
-        if not result or not result.title or not fuzzy_match(result.title, title):
+        scores = [best_ratio(search_title, node_names(n)) for n in nodes]
+        top = max(scores)
+        if wide and scores.count(top) > 1:
+            self.log.debug("IMDb has %d titles named like %r up to %s", scores.count(top), search_title, year)
+            return None
+        result = title_to_result(nodes[scores.index(top)], kind)
+        if not result or not result_matches(result, title):
             self.log.debug("IMDb title mismatch: searched %r, got %r", title, result.title if result else None)
             return None
 
@@ -140,11 +169,6 @@ class IMDBProvider(MetadataProvider):
     def get_external_ids(self, provider_id: int | str, kind: str) -> ExternalIds:
         """Return external IDs. For IMDB, the provider_id IS the IMDB ID."""
         return ExternalIds(imdb_id=str(provider_id))
-
-
-def match_ratio(node: dict, title: str) -> float:
-    names = [(node.get("titleText") or {}).get("text"), (node.get("originalTitleText") or {}).get("text")]
-    return max((SequenceMatcher(None, clean(title), clean(n)).ratio() for n in names if n), default=0.0)
 
 
 def persisted_query_missing(body: dict) -> bool:

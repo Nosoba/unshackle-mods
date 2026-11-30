@@ -37,7 +37,9 @@ from unshackle.core.manifests.segment_pipeline import (
     license_drm,
 )
 from unshackle.core.session import RnetSession
-from unshackle.core.tracks import Audio, DownloadContext, Subtitle, Track, Tracks, Video, resume
+from unshackle.core.tracks import Audio, DownloadContext, Subtitle, Track, Tracks, Video
+from unshackle.core.tracks.segment_store import DownloadMode, SegmentStore
+from unshackle.core.tracks.track import iter_top_level_boxes
 from unshackle.core.utilities import log_event, try_ensure_utf8
 from unshackle.core.utils import run_proxy
 from unshackle.core.utils.redact import safe_display_url
@@ -48,6 +50,16 @@ AUDIO_TAG_FOURCC = {"255": "AACL", "65534": "EC-3"}
 
 # Smooth FourCCs that Codec.from_mime (RFC 6381 names) doesn't know directly.
 FOURCC_MIME = {"H264": "avc1", "H265": "hvc1", "HEVC": "hvc1", "AACL": "mp4a", "AACH": "mp4a", "AACP": "mp4a"}
+
+
+def first_iv_size(path: Path) -> int:
+    """The per-sample IV size of the first fragment of a merged output, which the merge read from fragment 0."""
+    for box_type, offset, size in iter_top_level_boxes(path):
+        if box_type == b"moof":
+            with path.open("rb") as f:
+                f.seek(offset)
+                return read_per_sample_iv_size(f.read(size)) or 8
+    return 8
 
 
 class ISM:
@@ -431,15 +443,10 @@ class ISM:
         progress(total=len(segments))
 
         use_rolling_merge = config.merge_segments and not isinstance(track, Subtitle)
-        can_resume = config.continue_downloads and not use_rolling_merge
 
         assert isinstance(track.url, str)
-        digest = resume.fingerprint(track.url, [(url, None) for url in segments])
-        if not (can_resume and resume.reusable(save_dir, digest)):
-            shutil.rmtree(save_dir, ignore_errors=True)
-        save_dir.mkdir(parents=True, exist_ok=True)
-        if can_resume:
-            resume.write_sidecar(save_dir, digest)
+        store = SegmentStore(track, save_dir)
+        store.open(track.url, [(url, None) for url in segments], mode=DownloadMode(rolling_merge=use_rolling_merge))
 
         log_event(
             "manifest_ism_download_start",
@@ -456,7 +463,7 @@ class ISM:
             },
         )
 
-        iv_size = 8
+        iv_size = first_iv_size(save_path) if store.cursor and session_drm else 8
 
         def append_ism(dst: BinaryIO, segment_file: Path) -> None:
             """Write one fragment; segment 0 also synthesises the init box the fragments lack."""
@@ -481,6 +488,7 @@ class ISM:
             [{"url": url} for url in segments],
             save_dir,
             f"{{i:0{len(str(len(segments)))}}}.mp4",
+            store,
             rolling=use_rolling_merge,
             append=append_ism,
         )
@@ -501,8 +509,7 @@ class ISM:
             )
             raise FileNotFoundError(error_msg)
 
-        for control_file in save_dir.glob("*.!dev"):
-            control_file.unlink(missing_ok=True)
+        store.merging()
 
         if merger:
             check_merged(merger, len(segments), track, ctx, "ISM")

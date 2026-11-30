@@ -16,28 +16,35 @@ from typing import Any, BinaryIO
 from uuid import UUID
 
 from unshackle.core.constants import DOWNLOAD_CANCELLED, AnyTrack
-from unshackle.core.drm import DRM_T, ClearKeyCENC, ClearKeyCTR, MonaLisa, PlayReady, Widevine
+from unshackle.core.drm import DRM_T, WHOLE_FILE_DRM, ClearKeyCENC, ClearKeyCTR, MonaLisa, PlayReady, Widevine, cbcs
+from unshackle.core.drm.cbcs import SampleDecrypter
 from unshackle.core.drm.segment_decrypt import SegmentDecrypter
-from unshackle.core.drm.verify import decrypt_track
+from unshackle.core.drm.verify import decrypt_track, has_encrypted_sample_entry
 from unshackle.core.events import events
 from unshackle.core.remote_protocol import APIErrorCode, coded
 from unshackle.core.session import AnySession
-from unshackle.core.tracks import DownloadContext, Track, resume
+from unshackle.core.temp import low_free_space
+from unshackle.core.tracks import DownloadContext, Track
+from unshackle.core.tracks.segment_store import SegmentStore, decrypted
 from unshackle.core.tracks.track import assert_fragments_decrypted
 from unshackle.core.utilities import log_event, try_ensure_utf8
+
+
+def text_subtitle_bytes(data: bytes) -> bytes:
+    """`data` as UTF-8, with the &lrm; and &rlm; entities as their characters."""
+    return (
+        try_ensure_utf8(data)
+        .decode("utf8")
+        .replace("&lrm;", html.unescape("&lrm;"))
+        .replace("&rlm;", html.unescape("&rlm;"))
+        .encode("utf8")
+    )
 
 
 def append_segment(dst: BinaryIO, segment_file: Path, is_text_subtitle: bool) -> None:
     """Append one segment file to the output, with the text subtitle fixups when they apply."""
     if is_text_subtitle:
-        segment_data = try_ensure_utf8(segment_file.read_bytes())
-        segment_data = (
-            segment_data.decode("utf8")
-            .replace("&lrm;", html.unescape("&lrm;"))
-            .replace("&rlm;", html.unescape("&rlm;"))
-            .encode("utf8")
-        )
-        dst.write(segment_data)
+        dst.write(text_subtitle_bytes(segment_file.read_bytes()))
     else:
         with open(segment_file, "rb") as src:
             shutil.copyfileobj(src, dst, 1024 * 1024)
@@ -48,17 +55,24 @@ class RollingMerge:
 
     A cursor holds the next expected index; every `add` records one ready segment and then drains
     every contiguous ready segment from the cursor onward. A segment that carries a future (per-segment
-    decryption) waits for that future before the append, so the output never holds raw bytes.
+    decryption) appends the file that future gives, so the output never holds raw bytes. A merge that
+    resumes a checkpoint starts at its cursor, with dst at the checkpoint length.
 
     `append(dst, segment_file)` writes one segment; the default is a plain byte copy. A parser
     whose merge needs a per-segment transform, or a head that only exists once segment 0 has
     landed (ISM), passes its own.
     """
 
-    def __init__(self, dst: BinaryIO, append: Callable[[BinaryIO, Path], None] | None = None) -> None:
+    def __init__(
+        self,
+        dst: BinaryIO,
+        append: Callable[[BinaryIO, Path], None] | None = None,
+        cursor: int = 0,
+    ) -> None:
         self.dst = dst
         self.append = append or (lambda dst, path: append_segment(dst, path, is_text_subtitle=False))
-        self.cursor = 0
+        self.cursor = cursor
+        self.length = dst.tell()
         self.ready: dict[int, tuple[Path, Future | None]] = {}
 
     def add(self, index: int, segment_file: Path, future: Future | None = None) -> None:
@@ -68,9 +82,9 @@ class RollingMerge:
         while self.cursor in self.ready:
             path, pending = self.ready.pop(self.cursor)
             if pending is not None:
-                pending.result()
+                path = pending.result()
             self.append(self.dst, path)
-            self.cursor += 1
+            self.cursor, self.length = self.cursor + 1, self.dst.tell()
             # the bytes are already in the output; a handle another process still holds on
             # the just-replaced file (Windows) must not fail the track, the segment dir sweep
             # after the download removes any leftover
@@ -145,6 +159,7 @@ def fetch_segments(
     urls: list[dict[str, Any]],
     output_dir: Path,
     filename: str,
+    store: SegmentStore,
     *,
     rolling: bool = False,
     init: bytes | None = None,
@@ -153,19 +168,31 @@ def fetch_segments(
 ) -> tuple[RollingMerge | None, bytes | None]:
     """Download the segment requests and return the rolling merge, if any, and the init that heads the output.
 
-    With `rolling`, the init (or the decrypter's decrypted init) and each segment go into ctx.save_path
-    as they land. A decrypter gets every segment before its SEGMENT_DOWNLOADED event. Any failure closes
-    the decrypter and removes a rolling output. The returned init is the decrypter's decrypted init, else `init`.
+    With rolling, the init (or the decrypter's decrypted init) and each segment go into ctx.save_path
+    as they land, from the checkpoint of the store when it kept one. The download skips each segment the
+    store already holds. Each segment gets its SEGMENT_DOWNLOADED event before the decrypter gets it. Any
+    failure closes the decrypter, and a rolling output stays for the next run only when the store records
+    its checkpoint. The returned init is the decrypter's decrypted init, else init.
     """
     merger: RollingMerge | None = None
+    skip = store.skip
+    skipping: dict[str, Any] = {"skip": skip} if skip else {}
+    output: BinaryIO
     try:
         with ExitStack() as stack:
             if rolling:
-                output = stack.enter_context(open(ctx.save_path, "wb"))
-                head = decrypter.init_bytes() if decrypter else init
-                if head:
-                    output.write(head)
-                merger = RollingMerge(output, append)
+                if store.cursor:
+                    output = stack.enter_context(open(ctx.save_path, "r+b"))
+                    output.truncate(store.length)
+                    output.seek(store.length)
+                else:
+                    output = stack.enter_context(open(ctx.save_path, "wb"))
+                    head = decrypter.init_bytes() if decrypter else init
+                    if head:
+                        output.write(head)
+                merger = RollingMerge(output, append, store.cursor)
+                for index, path in sorted(store.clear.items()):
+                    merger.add(index, path)
 
             # an exception raised in this body (a decrypt failure re-raised by the merge)
             # must close the generator now, so its finally aborts the workers
@@ -182,15 +209,19 @@ def fetch_segments(
                         session=session,
                         adaptive=ctx.adaptive_workers,
                         processes=ctx.download_processes,
+                        **skipping,
                     )
                 )
             )
             for status_update in stream:
                 file_downloaded = status_update.get("file_downloaded")
                 if file_downloaded:
-                    future = decrypter.submit(file_downloaded) if decrypter else None
-                    # listeners get the segment while it still exists; the merge unlinks it
+                    if skip and int(file_downloaded.stem) in skip:
+                        # a service downloader that ignores skip fetched a segment the store holds
+                        file_downloaded.unlink(missing_ok=True)
+                        continue
                     events.emit(events.Types.SEGMENT_DOWNLOADED, track=track, segment=file_downloaded)
+                    future = decrypter.submit(file_downloaded, decrypted(file_downloaded)) if decrypter else None
                     if merger:
                         merger.add(int(file_downloaded.stem), file_downloaded, future)
                 else:
@@ -200,10 +231,11 @@ def fetch_segments(
                     ctx.progress(**status_update)
 
         head_init = decrypter.finish() if decrypter else init
-    except BaseException:
+    except BaseException as e:
         if decrypter:
             decrypter.close()
-        if merger:
+        if merger and not store.checkpoint(merger.cursor, merger.length):
+            low_free_space(e)
             ctx.save_path.unlink(missing_ok=True)
         raise
     return merger, head_init
@@ -231,49 +263,71 @@ def check_merged(merger: RollingMerge, total: int, track: AnyTrack, ctx: Downloa
     raise FileNotFoundError(error_msg)
 
 
-def decrypt_output(track: AnyTrack, ctx: DownloadContext, drm: DRM_T, decrypt: bool = True) -> None:
-    """Decrypt ctx.save_path through decrypt_track, check every fragment, and emit TRACK_DECRYPTED.
+def check_decrypted(track: AnyTrack, path: Path, drm: DRM_T | None) -> None:
+    """Raise if a fragment of `path` still carries encryption, and mark the track for a repack when its moov does.
+
+    A whole-file cipher leaves no fragments to check. An encrypted sample entry that survives the decrypt
+    would lock the muxer to a generic codec.
+    """
+    if not isinstance(drm, WHOLE_FILE_DRM):
+        assert_fragments_decrypted(path)
+    if has_encrypted_sample_entry(path):
+        track.needs_repack = True
+
+
+def decrypt_output(
+    track: AnyTrack, ctx: DownloadContext, drm: DRM_T, decrypt: bool = True, kid: UUID | None = None
+) -> None:
+    """Decrypt ctx.save_path through decrypt_track, check it, and emit TRACK_DECRYPTED.
 
     `decrypt=False` means a SegmentDecrypter already decrypted the segments, so only the check runs.
     """
-    ctx.progress(downloaded="Decrypting", completed=0, total=None)
-    decrypt_track(drm, ctx.save_path, ctx.license_widevine, decrypt=decrypt, track=track)
-    assert_fragments_decrypted(ctx.save_path)
+    decrypt_track(drm, ctx.save_path, ctx.license_widevine, kid, decrypt=decrypt, track=track)
+    check_decrypted(track, ctx.save_path, drm)
     track.drm = None
     events.emit(events.Types.TRACK_DECRYPTED, track=track, drm=drm, segment=None)
 
 
-def remove_segment_dir(save_dir: Path) -> None:
-    """Remove the segment directory, also when a superseded hedge download still dropped a .!dev file in it."""
-    if save_dir.exists() and save_dir.name.endswith("_segments"):
-        try:
-            save_dir.rmdir()
-        except OSError:
-            shutil.rmtree(save_dir, ignore_errors=True)
+def decrypt_samples(track: AnyTrack, ctx: DownloadContext, decrypter: Callable[[int], bytes | SampleDecrypter]) -> None:
+    """Decrypt ctx.save_path with the service sample decrypter, check it, and emit TRACK_DECRYPTED with no DRM."""
+    cbcs.decrypt_file(ctx.save_path, lambda _layout, entry: decrypter(entry.index))
+    check_decrypted(track, ctx.save_path, None)
+    events.emit(events.Types.TRACK_DECRYPTED, track=track, drm=None, segment=None)
 
 
-def complete_track(track: AnyTrack, ctx: DownloadContext, drm: DRM_T | None, decrypt: bool = True) -> None:
-    """Hand the merged file to the track: TRACK_DOWNLOADED, then the decryption, then the segment directory cleanup."""
+def complete_track(
+    track: AnyTrack, ctx: DownloadContext, drm: DRM_T | None, decrypt: bool = True, kid: UUID | None = None
+) -> None:
+    """Hand the merged file to the track, decrypt it, and remove the segment directory.
+
+    The track decrypts with `drm` (key ID `kid`), with the service sample decrypter of ctx, or both.
+    """
     track.path = ctx.save_path
-    events.emit(events.Types.TRACK_DOWNLOADED, track=track)
 
+    samples = None if DOWNLOAD_CANCELLED.is_set() else ctx.sample_decrypter
+    if drm or samples:
+        ctx.progress(downloaded="Decrypting", completed=0, total=None)
     if drm:
-        decrypt_output(track, ctx, drm, decrypt)
+        decrypt_output(track, ctx, drm, decrypt, kid)
+    if samples:
+        decrypt_samples(track, ctx, samples)
+    if drm or samples:
         ctx.progress(downloaded="Decrypted", completed=100, total=100)
 
-    remove_segment_dir(ctx.save_dir)
-    resume.clear_sidecar(ctx.save_dir)
-    ctx.progress(downloaded="Downloaded")
+    SegmentStore(track, ctx.save_dir).complete()
+    ctx.progress(downloaded="Downloaded", completed=100, total=100)
 
 
 __all__ = (
     "RollingMerge",
     "append_segment",
+    "check_decrypted",
     "check_merged",
+    "text_subtitle_bytes",
     "complete_track",
     "decrypt_output",
+    "decrypt_samples",
     "fetch_segments",
     "license_drm",
     "licensing",
-    "remove_segment_dir",
 )

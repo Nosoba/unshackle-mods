@@ -19,7 +19,7 @@ from typing import Any, NoReturn
 import pytest
 from aiohttp import web
 
-from unshackle.core.api import handlers, routes
+from unshackle.core.api import handlers, routes, server_keys
 from unshackle.core.api.compression import compression_middleware
 from unshackle.core.api.errors import APIError
 from unshackle.core.api.handlers import api_key_authentication, dashboard_authentication
@@ -43,6 +43,8 @@ from unshackle.core.remote_protocol import (
     TRACKS_ROUTE,
     APIErrorCode,
     AuthStatus,
+    LicensingMode,
+    Licensor,
 )
 from unshackle.core.titles.movie import Movie
 
@@ -188,8 +190,16 @@ def fault_cases() -> dict[str, Case]:
                 fill(LICENSE_ROUTE),
                 batch,
                 session=Faulty(),
-                patch={"fetch_init_segment": Faulty(kind, late).fail, **heartbeat},
+                patch={"server_keys.fetch_init_segment": Faulty(kind, late).fail, **heartbeat},
             )
+            if kind != "api":
+                cases[f"segments url {kind}{when}"] = Case(
+                    "POST",
+                    fill(SEGMENTS_ROUTE),
+                    BODIES[SEGMENTS_ROUTE],
+                    session=Faulty(),
+                    patch={"served_url": Faulty(kind, late).fail, **heartbeat},
+                )
         cases[f"license proxy {kind}"] = Case("POST", fill(LICENSE_ROUTE), BODIES[LICENSE_ROUTE], session=Faulty(kind))
         cases[f"segments {kind}"] = Case(
             "POST",
@@ -207,14 +217,14 @@ def fault_cases() -> dict[str, Case]:
             fill(BAD_KEY_ROUTE),
             BODIES[BAD_KEY_ROUTE],
             session=Faulty(),
-            patch={"load_server_vaults": Faulty(kind).fail},
+            patch={"server_keys.load_server_vaults": Faulty(kind).fail},
         )
         cases[f"keys {kind}"] = Case(
             "POST",
             fill(KEYS_ROUTE),
             BODIES[KEYS_ROUTE],
             session=Faulty(),
-            patch={"load_server_vaults": Faulty(kind).fail},
+            patch={"server_keys.load_server_vaults": Faulty(kind).fail},
         )
         cases[f"prompt get {kind}"] = Case("GET", fill(PROMPT_ROUTE), session=Faulty(input_bridge=Faulty(kind)))
         cases[f"prompt submit {kind}"] = Case(
@@ -237,7 +247,7 @@ def fault_cases() -> dict[str, Case]:
             "POST",
             SESSION_CREATE_ROUTE,
             BODIES[SESSION_CREATE_ROUTE],
-            patch={"resolve_handler_proxy": lambda *args: (None, None), "create_service_instance": Faulty(kind).fail},
+            patch={"resolve_handler_proxy": lambda *args: (None, None), "launch_served": Faulty(kind).fail},
         )
     cases["license unhashable track"] = Case(
         "POST", fill(LICENSE_ROUTE), {"track_id": ["v1"], "challenge": "AAAA"}, session=Faulty()
@@ -273,7 +283,7 @@ async def open_session(stand_in: Faulty, owner: str, status: AuthStatus) -> None
         stand_in,
         session_id=SESSION,
         owner_key=owner,
-        server_cdm=True,
+        licensing=LicensingMode(Licensor.SERVER_CDM),
         input_bridge=bridge,
         log_buffer=getattr(stand_in, "log_buffer", None),
     )
@@ -380,7 +390,7 @@ async def test_error_replies_match_the_snapshot(
         with pytest.MonkeyPatch.context() as mp:
             for target, value in item.patch.items():
                 module, _, attr = target.rpartition(".")
-                mp.setattr(routes if module == "routes" else handlers, attr, value)
+                mp.setattr({"routes": routes, "server_keys": server_keys}.get(module, handlers), attr, value)
             if item.session is not None:
                 await open_session(item.session, item.owner, item.status)
             try:

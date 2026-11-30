@@ -384,14 +384,13 @@ generally never touch this directly, but it explains behaviour you might observe
 |---|---|---|
 | Idle session TTL | **300s** (5 min) default | Refreshed on every request to the session and when a `titles` or `tracks` request ends. A remote session does not expire while a request works on it or while its remote session channel is open |
 | Max concurrent sessions | **100** default | When full, the least recently used remote session of the API key that holds the most is evicted. A remote session that a request works on goes last |
-| Auth/input timeout | **600s** (10 min) | Sessions still authenticating or awaiting a prompt use this longer window instead of the TTL |
+| Auth/input timeout | **600s** (10 min) | A remote session that still logs in, a prompt included, can stay idle for the larger of the TTL and this value |
 | Cleanup sweep | every 60s | Expired sessions are removed and their input prompts cancelled |
 
 !!! note "Auth is never rushed"
-    A remote session that is still `authenticating` or waiting on `pending_input` is
-    **not** subject to the short 300s TTL. It gets the full 600s auth window. This gives
-    you time to enter an interactive code without the remote session vanishing
-    mid-prompt.
+    A remote session that is still `authenticating` or waiting on `pending_input` can stay
+    idle for the larger of `session_ttl` and 600s. This gives you time to enter an interactive
+    code without the remote session vanishing mid-prompt.
 
 The TTL and max-session limits are read from server config:
 
@@ -489,10 +488,10 @@ object the dashboard shows as sent), and the track-selection hints `range_`, `vc
 `EC3`), and `forced_subs` and `exact_lang` (booleans). The server gives these values to the
 service in `ctx.parent.params`, never as service options, so a service option
 with the same name, such as an own `--lang`, does not get them. The server uses
-the `dl` default for each absent or malformed value: `lang` is `["orig"]`,
+the `dl` default for each absent value: `lang` is `["orig"]`,
 `v_lang`, `a_lang` and `acodec` are `[]`, and `forced_subs` and `exact_lang` are `false`. The
-server drops an unknown codec name. An empty array is a valid value and stays
-empty.
+server refuses a malformed value and an unknown codec or range name with
+`INVALID_PARAMETERS`. An empty array is a valid value and stays empty.
 
 The server does not forward the `dl` mode flags: `video_only`, `audio_only`,
 `subs_only`, `chapters_only`, `list_`, `skip_dl`, `sub_format`,
@@ -540,8 +539,8 @@ layer.
   channel carries it, or the client polls while its own requests run. A call that no client fetches within 10 seconds
   fails then, because no client is listening. A fetched call waits 60 seconds for its answer.
   The call leaves the auth status as it was. An answer never marks the remote session as client-authenticated.
-- `AUTH_INPUT_TIMEOUT = 600.0` seconds. This is also the TTL granted to
-  `AUTHENTICATING` sessions in the store. A remote session that waits on a prompt stays `AUTHENTICATING`.
+- `AUTH_INPUT_TIMEOUT = 600.0` seconds. An `AUTHENTICATING` remote session expires in the store after
+  the larger of `session_ttl` and this value. A remote session that waits on a prompt stays `AUTHENTICATING`.
 
 `GET /api/session/{id}/prompt` returns one of:
 
@@ -610,15 +609,20 @@ Source: `unshackle/core/api/session_store.py`. A singleton you get from
   take effect without recreating the store.
 - **`create()`** evicts the least-recently-accessed remote session of the API key that holds the most when at capacity,
   then stores a complete `SessionEntry` from the fields of the `create` handler and publishes the `create` event.
-- **`get()`** refreshes `last_accessed` through `touch()`. It returns `None` (and
-  deletes the entry) if an authenticated remote session has been idle longer than the
-  TTL. Remote sessions in `AUTHENTICATING` are exempt from TTL expiry.
-- **`cleanup_expired()`** runs every 60s: authenticated remote sessions expire at
-  `ttl`, in-flight-auth remote sessions expire at `AUTH_INPUT_TIMEOUT`. The removal of
-  a remote session cancels its `InputBridge` and deletes its cache directory (pruning
-  empty parent dirs up to, but not including, the cache root).
-- The server calls **`cancel_all_bridges()`** on shutdown, to unblock any waiting
-  auth threads.
+- **Expiry.** `get()` and `cleanup_expired()` use one rule. A remote session that no request holds
+  expires when it is idle for longer than `ttl`. While its login runs (`AUTHENTICATING`), the limit is
+  the larger of `ttl` and `AUTH_INPUT_TIMEOUT`.
+- **`get()`** refreshes `last_accessed` through `touch()`. It returns `None` and
+  deletes the entry when the remote session has expired.
+- **`cleanup_expired()`** runs every 60s and removes each expired remote session.
+- **Removal.** Eviction, expiry and `delete()` end the remote session the same way: they cancel its
+  `InputBridge`, close its channel, send the `delete` dashboard event, schedule a staged service reload
+  and delete its cache directory (pruning empty parent dirs up to, but not including, the cache root).
+- **`track_login(task)`** keeps each login task of `session/create` until it ends.
+- The server calls **`close()`** on shutdown. It ends each open remote session, which
+  unblocks any waiting auth threads, and deletes the cache directory of each one. It sends no dashboard event
+  and schedules no reload. It then waits up to 5 seconds for each login that still runs, and stops the sweep.
+  A login that ends after the shutdown deletes its cache directory again.
 
 `SessionEntry` fields:
 
@@ -727,14 +731,14 @@ the error codes and the request and reply shapes that it shares with the server 
       closes its remote session, so the drain can end and the refreshed cache comes back.
       It waits until `/api/health` reports the restarted server without `draining`,
       opens a new remote session, and continues with the next title.
-    - A lost remote session (`SESSION_NOT_FOUND`, a connection error, a timeout, a closed
-      tunnel or a gateway error page): the client waits for `/api/health`, then checks the
-      old remote session. A live remote session takes the call again only after a connection
-      error, because a timed-out call can already have run. A lost one is replaced: the
+    - A lost remote session (`SESSION_NOT_FOUND`, a connection error, an answer cut off
+      after its headers, a timeout, a closed tunnel or a gateway error page): the client waits
+      for `/api/health`, then checks the old remote session. A live remote session takes the
+      call again only after a connection error, because a timed-out call can already have run.
+      A cut-off answer counts as a connection error, so the server can run that call twice. A lost one is replaced: the
       client opens a new remote session, sends `titles` and the current title's `tracks`
-      again, and then sends the failed call again. A title or track that the new remote
-      session gives another ID keeps its old ID on the client, and the client sends the
-      new ID. The client matches a title by season and episode number, and a track by its
+      again, and then sends the failed call again. A title or track that the new remote session
+      gives another ID keeps its old ID on the client, and the client sends the new ID. The client matches a title by season and episode number, and a track by its
       attributes.
 
     The client waits up to 30 minutes for the server, which covers a deploy's drain. It
@@ -742,8 +746,12 @@ the error codes and the request and reply shapes that it shares with the server 
     for example after a change to the API key's `server_cdm` grant. An interactive login
     asks for its input again.
 - **Server resolution.** `resolve_server()` reads `config.remote_services.<name>`
-  into `{url, api_key, services, server_cdm}`, injecting the `server_cdm` flag into
-  the services map as `_server_cdm`.
+  into `{url, api_key, services, server_cdm}`. It puts the `server_cdm` flag into a
+  copy of the services map as `_server_cdm`, and never changes the loaded config.
+- **Optional routes.** A call to a route that an older server can lack (the segment filter,
+  bad content key reports, the log poll) counts as empty only when the server answers 404
+  with no `error_code`. Any other error stops the call: a segment filter that fails on the
+  server stops the track download, and the client never keeps every segment in its place.
 
 ---
 

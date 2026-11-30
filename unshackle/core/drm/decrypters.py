@@ -1,9 +1,8 @@
 """Whole-file CENC decryption with mp4decrypt or shaka-packager, shared by Widevine, PlayReady and ClearKeyCENC."""
 
+import contextlib
 import logging
-import shutil
 import subprocess
-import textwrap
 from collections.abc import Callable
 from pathlib import Path
 from time import monotonic
@@ -11,11 +10,9 @@ from typing import Any
 from uuid import UUID
 
 import click
-from rich.text import Text
 
 from unshackle.core import binaries
 from unshackle.core.config import config
-from unshackle.core.console import console
 from unshackle.core.drm.key_args import shaka_noise
 from unshackle.core.drm.verify import (
     decrypter_for,
@@ -25,6 +22,7 @@ from unshackle.core.drm.verify import (
 )
 from unshackle.core.remote_protocol import APIErrorCode, coded
 from unshackle.core.utilities import log_event
+from unshackle.core.utils.subprocess import ToolFailed, run_tool
 
 log = logging.getLogger(__name__)
 
@@ -81,7 +79,11 @@ def decrypt_cenc(drm: Any, path: Path, drm_type: str) -> None:
 
 
 def mp4decrypt(path: Path, key_args_for: Callable[[dict[int, UUID]], list[str]]) -> None:
-    """Decrypt ``path`` in place with mp4decrypt, taking the ``--key`` arguments from ``key_args_for(track_kids)``."""
+    """Decrypt ``path`` in place with mp4decrypt, taking the ``--key`` arguments from ``key_args_for(track_kids)``.
+
+    A failure keeps ``path`` as it is and removes the output. mp4decrypt exits 0 after it fails to
+    process a file and leaves a partial output, so this function also reads its stderr.
+    """
     if not binaries.Mp4decrypt:
         raise coded(OSError("mp4decrypt executable not found but is required."), APIErrorCode.DRM_ERROR)
 
@@ -89,32 +91,28 @@ def mp4decrypt(path: Path, key_args_for: Callable[[dict[int, UUID]], list[str]])
     key_args = key_args_for(kidless_track_kids(read_top_level_box(path, b"moov") or b""))
     cmd = [str(binaries.Mp4decrypt), "--show-progress", *key_args, str(path), str(output_path)]
 
+    output_path.unlink(missing_ok=True)
     try:
-        subprocess.run(
-            cmd,
-            check=True,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-    except subprocess.CalledProcessError as e:
-        error_msg = e.stderr if e.stderr else f"mp4decrypt failed with exit code {e.returncode}"
-        raise subprocess.CalledProcessError(e.returncode, cmd, output=e.stdout, stderr=error_msg) from None
-
-    if not output_path.exists():
-        raise RuntimeError(f"mp4decrypt failed: output file {output_path} was not created")
-    if output_path.stat().st_size == 0:
-        raise RuntimeError(f"mp4decrypt failed: output file {output_path} is empty")
-
-    path.unlink()
-    shutil.move(output_path, path)
+        p = run_tool("mp4decrypt", cmd, "mp4decrypt")
+        if b"failed to process" in p.stderr:
+            raise ToolFailed("mp4decrypt", p.returncode, cmd, p.stdout, p.stderr)
+        if not output_path.exists():
+            raise RuntimeError(f"mp4decrypt failed: output file {output_path} was not created")
+        if output_path.stat().st_size == 0:
+            raise RuntimeError(f"mp4decrypt failed: output file {output_path} is empty")
+        output_path.replace(path)
+    except (ToolFailed, RuntimeError) as e:
+        raise coded(e, APIErrorCode.DRM_ERROR) from None
+    finally:
+        with contextlib.suppress(OSError):
+            output_path.unlink(missing_ok=True)
 
 
-def shaka_decrypt(path: Path, keys: str, label: str) -> None:
+def shaka_decrypt(path: Path, keys: str) -> None:
     """Decrypt ``path`` in place with shaka-packager and its ``--keys`` value ``keys``.
 
-    Only a non-zero exit is a failure; its non-noise log lines go to the console under ``[label]``.
+    Only a non-zero exit is a failure; its error names the last non-noise log lines.
+    A track that shaka-packager skips because it has no samples leaves ``path`` as it is.
     """
     if not binaries.ShakaPackager:
         raise coded(OSError("Shaka Packager executable not found but is required."), APIErrorCode.DRM_ERROR)
@@ -131,44 +129,38 @@ def shaka_decrypt(path: Path, keys: str, label: str) -> None:
         config.directories.temp,
     ]
 
-    try:
-        p = subprocess.Popen(
-            [binaries.ShakaPackager, *arguments],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+    cmd = [binaries.ShakaPackager, *arguments]
+    p = subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
 
-        stream_skipped = False
-        shaka_log_buffer = ""
-        assert p.stderr is not None
-        for line in iter(p.stderr.readline, ""):
-            line = line.strip()
-            if not line:
-                continue
-            if "Skip stream" in line:
-                # file/segment was so small that it didn't have any actual data, ignore
-                stream_skipped = True
-            if shaka_noise(line):
-                continue
-            shaka_log_buffer += f"{line}\n"
+    stream_skipped = False
+    shaka_log_buffer = ""
+    assert p.stderr is not None
+    for line in iter(p.stderr.readline, ""):
+        line = line.strip()
+        if not line:
+            continue
+        if "Skip stream" in line:
+            stream_skipped = True
+        if shaka_noise(line):
+            continue
+        shaka_log_buffer += f"{line}\n"
 
-        p.wait()
+    p.wait()
 
-        if p.returncode != 0:
-            if shaka_log_buffer:
-                shaka_log_buffer = "\n            ".join(
-                    textwrap.wrap(shaka_log_buffer.rstrip(), width=console.width - 22, initial_indent="")
-                )
-                console.log(Text.from_ansi(f"\n[{label}]: " + shaka_log_buffer))
-            raise subprocess.CalledProcessError(p.returncode, [binaries.ShakaPackager, *arguments])
+    if p.returncode == 0xC000013A:  # STATUS_CONTROL_C_EXIT
+        raise KeyboardInterrupt()
+    if p.returncode != 0:
+        raise coded(ToolFailed("shaka-packager", p.returncode, cmd, stderr=shaka_log_buffer), APIErrorCode.DRM_ERROR)
 
-        path.unlink()
-        if not stream_skipped:
-            shutil.move(output_path, path)
-    except subprocess.CalledProcessError as e:
-        if e.returncode == 0xC000013A:  # STATUS_CONTROL_C_EXIT
-            raise KeyboardInterrupt() from None
-        raise
+    if stream_skipped:
+        log.warning(f"shaka-packager found no samples in {path.name}, kept the file as it is")
+        output_path.unlink(missing_ok=True)
+    else:
+        output_path.replace(path)

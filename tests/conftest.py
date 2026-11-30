@@ -14,6 +14,7 @@ import pytest
 from unshackle.core import binaries
 from unshackle.core import session as http_session
 from unshackle.core.config import config
+from unshackle.core.providers import anilist
 from unshackle.core.proxies.proxy import CATALOGUES
 from unshackle.core.update_checker import UpdateChecker
 
@@ -47,6 +48,12 @@ def no_update_check(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def no_anime_id_map(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the AniList ID map download and its cache file out of every test."""
+    monkeypatch.setattr(anilist, "western_id_map", dict)
+
+
+@pytest.fixture(autouse=True)
 def client_process(monkeypatch: pytest.MonkeyPatch) -> None:
     """Start as a client process, so a test that ran serve or a job worker cannot turn response bodies off."""
     monkeypatch.setattr(http_session, "record_bodies", True)
@@ -68,6 +75,12 @@ def default_muxing(monkeypatch: pytest.MonkeyPatch) -> None:
 def default_codec_names(monkeypatch: pytest.MonkeyPatch) -> None:
     """Name codecs with the built-in labels, whatever codec_names the local unshackle.yaml sets."""
     monkeypatch.setattr(config, "codec_names", {})
+
+
+@pytest.fixture(autouse=True)
+def no_filename_replacements(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep names as sanitize_filename makes them, whatever filename_replacements the local unshackle.yaml sets."""
+    monkeypatch.setattr(config, "filename_replacements", {})
 
 
 @pytest.fixture(autouse=True)
