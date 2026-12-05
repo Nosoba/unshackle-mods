@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Any, TypeVar
 from uuid import uuid4
 
+from unshackle.core import process_exit
+
 log = logging.getLogger("job_channel")
 
 ProgressSink = Callable[[dict[str, Any]], None]
@@ -52,6 +54,7 @@ class JobProgress:
     qr: str | None = None
     skipped_subtitles: list[dict[str, Any]] = field(default_factory=list)
     skipped_titles: list[dict[str, Any]] = field(default_factory=list)
+    already_present: list[dict[str, Any]] = field(default_factory=list)
     track_tree_text: str | None = None
     output_files: list[str] = field(default_factory=list)
 
@@ -128,7 +131,12 @@ class ProgressFile:
         self._lock = threading.Lock()
 
     def __call__(self, update: dict[str, Any]) -> None:
-        """Write the record with ``update`` applied; it logs and drops a bad update and never raises."""
+        """Write the record with ``update`` applied; it logs and drops a bad update and never raises.
+
+        A worker that stops writes nothing: the parent has removed the file of a cancelled job.
+        """
+        if process_exit.stopping():
+            return
         try:
             with self._lock:
                 state = replace(self.state)
@@ -148,6 +156,7 @@ class JobPayload:
     title_id: str
     parameters: dict[str, Any] = field(default_factory=dict)
     speed_limit: float | None = None
+    archive_scope: str = "api-unowned"
 
     @classmethod
     def read(cls, path: Path) -> JobPayload:

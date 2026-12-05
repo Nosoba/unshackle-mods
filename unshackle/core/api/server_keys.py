@@ -6,6 +6,7 @@ import logging
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from unshackle.core.api import licence_cap
@@ -14,12 +15,12 @@ from unshackle.core.api.key_policy import KeyPolicy
 from unshackle.core.api.progress import track_log_label
 from unshackle.core.api.sanitize import sanitize_log
 from unshackle.core.cdm.choice import SYSTEMS, choose_cdm
-from unshackle.core.cdm.detect import cdm_system
+from unshackle.core.cdm.detect import cdm_system, plugin_device
 from unshackle.core.cdm.loader import device_system
-from unshackle.core.drm import WHOLE_FILE_DRM, is_null_key, whole_file_cipher
+from unshackle.core.drm import CustomDRM, custom_drm, device_licensed, held_key, is_null_key, whole_file_cipher
 from unshackle.core.drm.discovery import drm_from_init_segment, ensure_track_drm, fetch_init_segment, track_pssh
 from unshackle.core.remote_protocol import APIErrorCode
-from unshackle.core.utilities import declared_kwargs
+from unshackle.core.title_source import service_licence
 from unshackle.core.utils.redact import redact_all
 
 if TYPE_CHECKING:
@@ -378,7 +379,6 @@ def handle_single_server_cdm(
     from unshackle.core.cdm import load_cdm
     from unshackle.core.cdm.detect import is_playready_cdm, is_widevine_cdm
 
-    ensure_track_drm(track, getattr(service, "session", None))
     shared = {} if shared is None else shared
     service_name = service.__class__.__name__
 
@@ -399,6 +399,7 @@ def handle_single_server_cdm(
             return vault_keys
         raise refusal or APIError(APIErrorCode.NO_CONTENT, "The server vault holds no content key for this track")
 
+    licence = partial(service_licence, service, drm_type, title=title, track=track)
     if drm_type == "playready":
         from unshackle.core.drm import PlayReady
 
@@ -424,9 +425,7 @@ def handle_single_server_cdm(
             track,
             cdm=cdm,
             certificate=lambda challenge, **_: None,
-            licence=lambda **kw: service.get_playready_license(
-                **declared_kwargs(service.get_playready_license, {**kw, "title": title, "track": track})
-            ),
+            licence=licence,
         )
     elif drm_type == "widevine":
         from pywidevine.pssh import PSSH as WvPSSH
@@ -455,9 +454,7 @@ def handle_single_server_cdm(
             certificate=lambda challenge, **_: service.get_widevine_service_certificate(
                 challenge=challenge, title=title, track=track
             ),
-            licence=lambda **kw: service.get_widevine_license(
-                **declared_kwargs(service.get_widevine_license, {**kw, "title": title, "track": track})
-            ),
+            licence=licence,
         )
     else:
         raise APIError(
@@ -480,6 +477,38 @@ def note_served_keys(session: Any, keys: dict[str, str], sources: dict[str, str]
     """
     for kid, key in keys.items():
         session.served_keys[kid] = (key, sources.get(kid, "cdm"))
+
+
+def plugin_keys(
+    session: Any, track: Any, drm: CustomDRM, sources: dict[str, str], shared: dict[str, Any] | None = None
+) -> dict[str, str]:
+    """The content keys of a plugin DRM track: a server vault that holds its KIDs, else a licence with the server's
+    device of the plugin, which the service gets through ``cdm_for``.
+
+    It raises the refusal of ``live_licence_refusal`` before a live licence, as for a CDM track, and records the
+    keys as served. ``sources`` gets the vault name of each content key a server vault supplied. A licence content key
+    is not cached to the server vaults: it is unproven until the client decodes the track.
+    """
+    service = session.service_instance
+    if drm.kids and (hit := check_vaults(drm.kids, service.__class__.__name__, shared=shared)):
+        keys, found = hit
+        sources.update(found)
+    else:
+        if refusal := live_licence_refusal(session, track):
+            raise refusal
+        cdm = once(
+            {} if shared is None else shared,
+            ("plugin device", drm.plugin_id),
+            lambda: plugin_device(service.ctx.obj.cdm_for, drm.plugin_id),
+        )
+        if cdm is None:
+            raise APIError(APIErrorCode.DRM_ERROR, f"The server has no {drm.label} device for this service")
+        drm.license(cdm)
+        keys = {kid.hex: key for kid, key in drm.content_keys.items() if not is_null_key(key)}
+        if not keys:
+            raise APIError(APIErrorCode.NO_CONTENT, f"The {drm.label} licence returned no content keys")
+    note_served_keys(session, keys, sources)
+    return keys
 
 
 def pssh_set(track: Any) -> tuple:
@@ -622,13 +651,15 @@ class BatchKeys:
     drm_types: dict[str, str] = field(default_factory=dict)
     drm_type: str | None = None
     capped_tracks: dict[str, dict[str, Any]] = field(default_factory=dict)
+    bridge_kids: dict[str, list[str]] = field(default_factory=dict)
 
 
 def resolve_batch(session: Any, track_ids: Iterable[str], drm_type: str, policy: KeyPolicy) -> BatchKeys:
     """The server keys of each track in ``track_ids`` the remote session holds, with the client's ``drm_type``.
 
-    A whole-file cipher track gets its file key, a track without a licensed DRM is listed as clear, and a
-    track the server must not license live is listed as capped with its refusal details.
+    A whole-file cipher track gets its file key; a track of a locally licensed plugin DRM gets its keys from
+    ``plugin_keys``. A track without a licensed DRM, or with a plugin DRM that holds its content key, is listed as
+    clear, and a track the server must not license live is listed as capped with its refusal details.
     ``drm_type`` of the result is the system of the last keyed track.
     """
     resolver = ServerKeys(session, policy)
@@ -638,10 +669,24 @@ def resolve_batch(session: Any, track_ids: Iterable[str], drm_type: str, policy:
         track = session.tracks.get(tid)
         if not track:
             continue
+        custom = custom_drm(track)
+        if device_licensed(custom):
+            sources: dict[str, str] = {}
+            try:
+                keys = plugin_keys(session, track, custom, sources, resolver.shared)
+            except (Exception, SystemExit) as e:
+                if isinstance(e, APIError) and e.error_code is APIErrorCode.SERVER_CDM_CAPPED:
+                    batch.capped_tracks[tid] = e.details
+                else:
+                    resolver.warn(f"Failed to license track {track_log_label(track)}: {redact_all(str(e))}")
+                continue
+            batch.keys[tid] = keys
+            batch.vault_keys.extend(sources)
+            continue
 
         svc_session = getattr(service, "session", None)
         init_data = fetch_init_segment(track, svc_session)
-        ensure_track_drm(track, svc_session, init_data)
+        ensure_track_drm(track, svc_session, init_data, bridge=service.fairplay_bridge() is not None)
         cipher = whole_file_cipher(track)
         if cipher is not None:
             if not session.licensing.vault_only:
@@ -650,11 +695,12 @@ def resolve_batch(session: Any, track_ids: Iterable[str], drm_type: str, policy:
                 except (Exception, SystemExit) as e:
                     resolver.warn(f"Failed to license track {track_log_label(track)}: {redact_all(str(e))}")
             continue
-        if not track.drm or all(isinstance(d, WHOLE_FILE_DRM) for d in track.drm):
+        if not track.drm or held_key(custom):
             log.info(f"Track {track_log_label(track)} needs no licence, so it has no keys to resolve")
             batch.clear_tracks.append(tid)
             continue
 
+        bridge_kids = list(dict.fromkeys(kid.hex for d in track.drm if getattr(d, "bridged", False) for kid in d.kids))
         title = find_title_for_track(tid, session)
         candidates = licence_candidates(session, policy, drm_type, track, resolver.warn)
         probed: uuid.UUID | None = None
@@ -670,6 +716,8 @@ def resolve_batch(session: Any, track_ids: Iterable[str], drm_type: str, policy:
 
         if result.keys:
             batch.keys[tid] = result.keys
+            if bridge_kids:
+                batch.bridge_kids[tid] = bridge_kids
             note_served_keys(session, result.keys, result.sources)
             batch.vault_keys.extend(result.sources)
             if result.drm_type:

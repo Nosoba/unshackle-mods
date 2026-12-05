@@ -13,11 +13,11 @@ When a download finishes, unshackle builds the final path from three pieces:
 ```
 
 - **Output directory**: `directories.downloads` from your config, or whatever you pass to `-o/--output` on the command line for a single run.
-- **Folder template**: an optional per-title subfolder. unshackle **always** puts TV episodes and songs in a folder. Movies only get one if you define a `movies` folder template, or a single-string `folder` template that applies to all title kinds (see [Folder templates](#folder-templates)).
+- **Folder template**: an optional per-title subfolder. Output is flat by default for every title kind, even with a template configured. Use `-F`/`--folder` to enable title folders; see [Folder templates](#folder-templates) for how they are named.
 - **Filename template**: the `output_template` for the title kind (movie, series, or song).
 - **Extension**: chosen by the muxer for a movie or an episode: `.mkv` for video, `.mka` for audio-only, `.mks` for subtitle-only, `.mp4` for [DTS:X Profile 2 and MPEG-H audio](#dtsx-profile-2-and-mpeg-h-output) and [3D video](#3d-output). unshackle does not mux a song. It remuxes a song into the container of its codec, such as `.flac`, `.opus`, or `.m4a`. Read [Music output files](#music-output-files).
 
-!!! example "A typical episode path"
+!!! example "An episode path with `--folder`"
     ```text
     /home/user/Downloads/
       └─ Show Name S01 1080p EXAMPLE WEB-DL DDP5.1 H.264/
@@ -25,13 +25,9 @@ When a download finishes, unshackle builds the final path from three pieces:
     ```
     The folder name comes from the `series` folder template and the file from the `series` output template.
 
-Two command-line flags change this layout for a single run:
-
-| Flag | Effect |
-|---|---|
-| `-o`, `--output` | Use this directory instead of `directories.downloads`. |
-| `-F`, `--folder` | Put the episode in a per-title subfolder; off means write straight into the output directory. |
-| `--no-source` | Omit the service source tag from both the filename and folder (the `{source}` variable resolves to empty). |
+The [CLI reference](cli-reference.md#output-muxing-files) lists the layout flags. `--no-folder`
+forces flat output and takes precedence over `-F`/`--folder`. `--no-source` makes `{source}`
+empty in both the filename and folder name.
 
 !!! info "Which tag `{source}` uses"
     `{source}` is the Service's **first `ALIASES` entry**, falling back to the class name when a
@@ -50,17 +46,7 @@ output_template:
   songs: "{track_number}. {title}"
 ```
 
-The recognized kinds are:
-
-| Kind | Applies to | Default when unset |
-|---|---|---|
-| `movies` | Movies | *(required for movie downloads to be named, no built-in default)* |
-| `series` | TV episodes | *(required for episode downloads to be named)* |
-| `songs` | Music tracks | `"{track_number}. {title}"` |
-| `albums` | Album **folders** only (see below) | - |
-
-!!! note
-    `movies` and `series` have no hardcoded filename fallback. If you download those title types, define their templates. `songs` falls back to `"{track_number}. {title}"` when omitted.
+The kinds are `movies`, `series`, `sports`, `songs` and `albums` (folders only). The [`output_template` reference](../reference/configuration/output.md#output_template) gives what each kind applies to and what unshackle uses when you leave one out.
 
 ### Required vs. optional variables
 
@@ -101,53 +87,8 @@ unshackle looks at the characters you place *between* variables to decide the fi
 
 ## Template variables
 
-Every variable below is valid in both output and folder templates. unshackle takes the values from the downloaded media (through MediaInfo), from the title metadata, or from your config. A variable that does not apply to a title becomes an empty string.
-
-### Common / video
-
-| Variable | Meaning | Example |
-|---|---|---|
-| `title` | Title name (movie/show/song name; `$` is rendered as `S`) | `The Show` |
-| `title_type` | Media kind of the title | `movie`, `series`, `music` |
-| `year` | Release year | `2024` |
-| `source` | Service tag: its first `ALIASES` entry, else the class name (empty with `--no-source`) | `EXAMPLE` |
-| `quality` | Standard resolution with scan suffix | `1080p`, `2160p`, `576i` |
-| `resolution` | Standard resolution number only | `1080` |
-| `video` | Video codec | `H.264`, `H.265` |
-| `hdr` | Dynamic-range label | `HDR`, `HDR10P`, `DV`, `DV.HDR`, `DV.HDR10P`, `HDRVivid`, `HLG` |
-| `hfr` | High frame rate marker (frame rate > 30) | `HFR` |
-| `3d` | Stereoscopic 3D marker (MV-HEVC video) | `3D` |
-| `edition` | Edition label from the track, if any | `Directors Cut` |
-| `tag` | Release-group tag (from `config.tag` or `--tag`) | `TAG` |
-| `repack` | `REPACK` when the `--repack` flag is used | `REPACK` |
-| `lang_tag` | Result of your `language_tags` rules, if configured | `MULTi` |
-
-!!! note "`quality` and `resolution` use the standard height"
-    unshackle names a video by the nearest standard height (4320, 2160, 1440, 1080, 720, 576, 540,
-    480, 360 or 240) when it is within 10%. It measures the short side and the height that a 16:9
-    picture of the same width has, and uses the larger one. So a cropped 1920x800, a padded
-    1920x1088 and a 1080x1920 portrait video are all `1080p`. A short side within 16 lines of
-    2160, 1440 or 1080 gives that height, so an ultrawide 2560x1080 is `1080p`. A size with no
-    standard height near it, such as 1600x900, keeps its own height. `dl -q` and the
-    `dl --export` file name use the same rule.
-
-!!! note "How `language_tags` rules match"
-    unshackle tries the rules in order, and they compare languages with the same [matching rules](downloading.md#exact-vs-fuzzy-matching) as `-l`: a rule condition of `en` matches `en-US`, `en-GB`, and any other `en-*` form, but `es-419` matches only `es-419`. Within a single rule, **all** conditions must match (AND logic) for it to apply. The first rule that fully matches wins. If none match, unshackle removes `{lang_tag?}` from the filename cleanly.
-
-### Episode-specific
-
-| Variable | Meaning | Example |
-|---|---|---|
-| `season` | Zero-padded season (`S%02d`) | `S01` |
-| `episode` | Zero-padded episode (`E%02d`) | `E05` |
-| `season_episode` | Combined | `S01E05` |
-| `episode_name` | Episode title | `Pilot` |
-| `part` | Part index of a [split episode](#split-episodes), empty otherwise | `2` |
-| `absolute` | Absolute episode number, zero-padded to 3 digits, empty when unknown | `007` |
-| `date` | ISO air date, empty when the episode has none | `2024-06-01` |
-
-!!! note "Daily & sports content"
-    When an episode has an air date, unshackle switches to date-based naming automatically. `season` and `season_episode` become the formatted air date, unshackle clears `episode` and `year`, and `{date}` holds the ISO date. The date's internal separator (dots or spaces) follows your `series` template style.
+The [template variable reference](../reference/configuration/output.md#template-variables) lists
+what each variable holds, which templates can use it, and how dates appear in filenames.
 
 ### Split episodes {#split-episodes}
 
@@ -159,7 +100,7 @@ Show.Name.S01E01.2.1080p.EXAMPLE.WEB-DL.DDP5.1.H.264-TAG.mkv
 
 The part hangs off the episode number with a dot, the same form `-w S01E01.2` selects, so the filename says exactly which key it is. The group tag stays last. A half episode such as Hulu Japan's `第7.5話` is stored as episode 7 part 5 and named the same way.
 
-The part is left out of the folder name, so every part of an episode lands in the same season folder:
+With `--folder`, the part is left out of the folder name, so every part lands in the same season folder:
 
 ```text
 The.Show.S01.1080p.EXAMPLE.WEB-DL.DDP5.1.H.264-TAG/
@@ -170,14 +111,12 @@ The.Show.S01.1080p.EXAMPLE.WEB-DL.DDP5.1.H.264-TAG/
 
 The same holds for a folder template of your own: `{season}` never picks up the part, and `{season_episode}` drops it inside a folder template. unshackle names an episode with no part like any other episode.
 
-!!! note "What media servers do with the part token"
-    The form above follows scene practice for genuinely split episodes. Kodi stacks the parts back into one playable episode automatically. Jellyfin lists two versions of S01E01, still correct and playable, because its stacking pattern expects the part marker at the end of the name. Plex uses a closed-source scanner, so what it does with text after the part token is not known.
 
-For custom templates there is also a standalone [`{part}`](../reference/configuration/output.md#output_template) variable. You rarely want it, see the caveat on that page.
+For custom templates there is also a standalone [`{part}`](../reference/configuration/output.md#template-variables) variable. You rarely want it, see the caveat on that page.
 
 ### Sports events {#sports-events}
 
-A service can mark an episode as a sports event. That episode then uses the `sports` output template and the `sports` folder template, if you set them. Without them it uses the `series` templates, as before.
+A service can mark an episode as a sports event. That episode then uses the `sports` output template and the `sports` folder template, if you set them. Without them it uses the `series` templates.
 
 ```yaml title="unshackle.yaml"
 output_template:
@@ -186,12 +125,9 @@ output_template:
     sports: "{title}.{year?}"
 ```
 
-A `sports` template can use every series variable, with two differences:
+A `sports` template can use every series variable. `{date}` and `{year}` work differently there; see the [template variable reference](../reference/configuration/output.md#template-variables).
 
-- `{date}` holds the air date in the separator style of the template (`2026.11.01`), and is empty when the event has no air date.
-- `{year}` is empty when the event has an air date, because the date holds the year.
-
-An event with a year and no air date, and an event with an air date:
+With `--folder`: an event with a year and no air date, and an event with an air date:
 
 ```text
 League.2026/
@@ -202,38 +138,11 @@ Club.League.2026/
 
 A `sports` folder template groups by `{year}`, or by the air year when the event has no year. `{season}`, `{episode}` and `{season_episode}` are not useful in a `sports` template. Use `-w S01E02` to select an event: the season and episode numbers stay on the title.
 
-### Audio
-
-| Variable | Meaning | Example |
-|---|---|---|
-| `audio` | Audio codec; rename it with [`codec_names`](../reference/configuration/output.md#codec_names) | `DDP`, `DD`, `AAC`, `DTS-X` |
-| `audio_channels` | Channel layout; bed.LFE.heights when the track has height channels | `5.1`, `2.0`, `5.1.4` |
-| `audio_full` | Codec + channels combined; a name that ends in a digit gets a separator | `DDP5.1`, `DTS-X.5.1.4`, `AC-4.2.0` |
-| `atmos` | `Atmos` when any track carries JOC | `Atmos` |
-| `dual` | `DUAL` for two audio languages (see [`dual_multi_mode`](../reference/configuration/download.md#dual_multi_mode)) | `DUAL` |
-| `multi` | `MULTi` for more than two audio languages | `MULTi` |
-| `dubbed` | `DUBBED` for a single audio language that is not the original (strict mode only) | `DUBBED` |
-
-### Music-specific
-
-| Variable | Meaning |
-|---|---|
-| `track_number` | Zero-padded track number |
-| `artist` / `album_artist` | Artist / album artist (falls back to artist) |
-| `album` | Album name |
-| `disc` | Disc number (only shown when greater than 1) |
-| `track_total` / `disc_total` | Totals |
-| `release_type` | `album`, `single`, `ep`, or another type the service supplies |
-| `genre` | Genre |
-| `explicit` | `Explicit` when flagged |
-| `isrc` / `upc` / `label` | ISRC, UPC and record label |
-
-!!! warning "Unknown variables are ignored, not errors"
-    If you use a variable that is not in the list above, unshackle gives a warning at startup but continues. Double-check spelling. A typo'd `{quailty}` stays in the filename literally, or unshackle drops it. unshackle does not fill it in.
-
 ## Folder templates
 
-Folder templates sit under a special `folder` config key inside `output_template`. unshackle reads this config key separately from the filename kinds. You can give it a single string (for all title kinds) or a per-kind map.
+Set `output_template.folder` to a single template for all title kinds or a per-kind map.
+This key names folders; it does not enable them. Use `-F`/`--folder` for one run or set
+[`dl.folder: true`](../reference/configuration/download.md#dl) as a default in `unshackle.yaml`.
 
 === "Single folder template"
 
@@ -256,15 +165,13 @@ Folder templates sit under a special `folder` config key inside `output_template
         albums: "{artist} - {album} ({year})"
     ```
 
-The per-kind folder config keys are `movies`, `series`, `sports`, `songs`, and `albums`. Any other config key gives a startup warning. Folder templates permit path separators (`/` or `\`). unshackle formats each segment independently, so you can assemble nested directory structures like `Show/Season 01`. unshackle reads the separator style from the whole template, so it spaces every segment alike.
+The per-kind folder config keys are the [output kinds](../reference/configuration/output.md#output_template). Any other config key gives a startup warning. Folder templates permit path separators (`/` or `\`). unshackle formats each segment independently, so you can assemble nested directory structures like `Show/Season 01`. unshackle reads the separator style from the whole template, so it spaces every segment alike.
 
-**Fallback behaviour:**
+**Fallbacks when folders are enabled:**
 
 - A per-kind folder template wins if present. If there is none, unshackle uses the single `folder` string. If there is no `folder` string either, unshackle falls back to a built-in default.
-- Built-in defaults when no folder template is set. Movies get no folder at all unless a `movies` folder template (or a single-string `folder` template) exists. Series fall back to a folder *derived* from the `series` output template (stripping `{episode}`, `{episode_name}`, and collapsing `{season_episode}` down to `{season}`). A sports event with no `sports` folder template uses the `series` folder template, or derives its folder from the `sports` output template when there is no folder template. Music albums fall back to `{artist} - {album} ({year})`. If the song has no year, the folder name is only `{artist} - {album}`.
+- Built-in defaults when no folder template is set. Movies get no folder at all unless a `movies` folder template (or a single-string `folder` template) exists. Series fall back to a folder *derived* from the `series` output template (stripping `{episode}`, `{episode_name}`, and collapsing `{season_episode}` down to `{season}`). A sports event with no `sports` folder template uses the `series` folder template, or derives its folder from the `sports` output template when there is no folder template. Music albums fall back as the [`albums` row](../reference/configuration/output.md#output_template) gives.
 
-!!! note "Movies are flat by default"
-    Episodes and songs are always foldered. unshackle writes movies directly into the output directory *unless* you define a `movies` folder template (or a single-string `folder` template, which folders every kind). Set one if you want each movie in its own directory.
 
 ## Music output files
 
@@ -303,8 +210,8 @@ end of the song, unshackle shows a warning and keeps the full download.
 unshackle writes no `.mkv` file for music, and the [muxing options](#muxing-options) below do not
 apply.
 
-The `songs` output template names the file. The `albums` folder template names the folder
-around it.
+The `songs` output template names the file. With `--folder`, the `albums` folder template
+names the folder around it.
 
 ```text
 /home/user/Downloads/
@@ -331,7 +238,7 @@ warning. An MKA file gets no cover art.
 
 unshackle writes lyrics when the service supplies them: a `LYRICS` Vorbis comment for FLAC, a
 `USLT` frame for MP3, and a `©lyr` atom for M4A. Ogg uses the same `LYRICS` field as
-FLAC. unshackle does not write synchronized lyrics (`SYLT`).
+FLAC. unshackle does not write synchronised lyrics (`SYLT`).
 
 The embedded lyrics are plain text. A service can also save timed lyrics in a file beside
 the audio, for example `08.Get.Lucky.lrc` next to `08.Get.Lucky.m4a`. A music player reads
@@ -350,14 +257,14 @@ warning and continues.
 
 ### Track names and language tags
 
-When the service gives a track no name, unshackle names it with the English name of its language,
-such as `English`, `Portuguese (Portugal)` or `Spanish (Latin America)`. The name leaves out the
-region that is the default for the language, so `en-US` is `English` and `pt-BR` is `Portuguese`,
-but `en-GB` is `English (United Kingdom)`. A name from the service is kept as is. unshackle adds the SDH, CC, Forced or Descriptive label after either name.
+In `--list` and REST API track previews, unshackle uses the name from the service when present,
+otherwise the English name of the language, such as `English` or `Portuguese (Portugal)`. The name
+omits the default region: `en-US` is `English`, `pt-BR` is `Portuguese`, and `en-GB` is
+`English (United Kingdom)`. unshackle appends the SDH, CC, Forced or Descriptive label after either name.
 
 A subtitle in a language with more than one script gets the script from its region:
 
-| Service tag | Tag in the file | Track name |
+| Service tag | Tag in the file | Preview name |
 |-------------|-----------------|------------|
 | `zh-TW` | `zh-Hant-TW` | Chinese (Traditional) |
 | `zh-HK` | `zh-Hant-HK` | Chinese (Traditional, Hong Kong) |
@@ -377,7 +284,7 @@ the audio a region and no script, and gives the subtitles a script:
 | Title language and audio | `cmn-TW` | `yue-HK` |
 | Subtitles | `zh-Hant` or `cmn-Hant` | `yue-Hant` |
 
-With these tags, `-l orig` selects the audio and `-sl orig` selects the Traditional subtitles. Do not
+With these tags, `-al orig` selects the audio and `-sl orig` selects the Traditional subtitles. Do not
 mix the forms. A bare `cmn` implies Simplified Chinese, so a `cmn` title language makes `-sl orig`
 select Simplified subtitles. A `zh-TW` title language with `cmn` audio selects no audio, because
 `zh-TW` implies Traditional Chinese. Cantonese and Chinese never match, so `-sl orig` on a `yue-HK`
@@ -386,41 +293,44 @@ title does not select `zh-Hant` subtitles; select them with `-sl zh-Hant`.
 The `{dual}`, `{multi}` and `{dubbed}` file name tags count `cmn` as `zh` and keep `yue` separate
 (see [`dual_multi_mode`](../reference/configuration/download.md#dual_multi_mode)).
 
-Set `muxing.track_names` to `native` to name each track in its own language. The same rules apply
-to the script and the region:
+Set `muxing.track_names` to `native` for fallback names in each track's own language. The same
+script and region rules apply:
 
 ```yaml title="unshackle.yaml"
 muxing:
   track_names: native
 ```
 
-| Service tag | Track name |
-|-------------|------------|
+| Service tag | Preview name |
+|-------------|--------------|
 | `zh-TW` subtitle | 中文（繁體） |
 | `zh-HK` subtitle | 中文（繁體，香港） |
 | `pt-PT` | Português (Portugal) |
 | `es-419` | Español (Latinoamérica) |
 | `ja-JP` | 日本語 |
 
-Set `muxing.track_names` to `none` to leave a track unnamed when the service gives it no name. An
-SDH, CC, Forced or Descriptive track then has only that label as its name.
+Set `muxing.track_names` to `none` to omit the fallback name. Any SDH, CC, Forced or Descriptive
+label still appears.
 
-The option also changes the names in `--list` and in the `track_name` field of the REST API.
+`muxing.track_names` applies to previews and to fallback names for audio embedded in a video track.
+At mux time, standalone audio and subtitle tracks are named in their own language. An original-language
+track gets a translated suffix by default, such as `日本語 [オリジナル]`.
 
 Set `muxing.original_label` to add a label after the name of each audio and subtitle track in the
-title's original language. unshackle also sets the Matroska original flag on these tracks, but some
-players show only the name. MP4 output has no original flag, so there the label is the only marker:
+title's original language. By default, unshackle also sets the Matroska original flag on these
+tracks, but some players show only the name. MP4 output has no original flag, so there the label
+is the only marker:
 
 ```yaml title="unshackle.yaml"
 muxing:
   original_label: "[Original]"
 ```
 
-| Track | Track name |
-|-------|------------|
-| Japanese audio, original language | Japanese [Original] |
-| Japanese SDH subtitle, original language | Japanese [Original] (SDH) |
-| Korean subtitle | Korean |
+| Track | Preview name | Muxed name |
+|-------|--------------|------------|
+| Japanese audio, original language | Japanese [Original] | 日本語 [Original] |
+| Japanese SDH subtitle, original language | Japanese [Original] (SDH) | 日本語 [Original] (SDH) |
+| Korean subtitle | Korean | 한국어 |
 
 The label can be any text, for example `"| Original"` or a label in another language. Put it in
 quotes: YAML reads an unquoted `[Original]` as a list, and an unquoted `| Original` stops the config
@@ -495,14 +405,7 @@ muxing:
     subtitle: en
 ```
 
-| Key | Type | Default | Effect |
-|---|---|---|---|
-| `set_title` | bool | `true` | Write the title name into the MKV container title with `--title`. Set to `false` to omit it. |
-| `original_flag` | bool | `true` | Tag original-language tracks with `--original-flag`. Set to `false` to leave it off every track. |
-| `merge_video` | bool | `false` | Group video tracks that share the same resolution, range, and codec into one file so only language varies inside it. |
-| `merge_audio` | bool | `true` | Merge audio tracks of the same kind so multiple languages sit in one file. |
-| `default_language` | map | *(unset)* | Preferred language per track type (`video` / `audio` / `subtitle`). A track in the preferred language is flagged as the default track. |
-| `default_subtitle_type` | str or list | *(unset)* | The subtitle types that can take the default flag, in order: `forced`, `normal`, `sdh` (CC counts as SDH). The first subtitle track of the first type that the title has gets the flag. |
+The [`muxing` reference](../reference/configuration/download.md#muxing) gives the type, default and values of each config key.
 
 When no track has the preferred language, unshackle applies sensible defaults. The video default falls back to the title language, then the original-language track, then the first track. The audio default is the original-language track. The subtitle default is a forced track in the language of the default audio track.
 
@@ -513,11 +416,11 @@ Set `default_subtitle_type` to give the subtitle default to a different type. `d
 
 !!! tip "Hiding `Service kind: original`"
     MediaInfo renders `--original-flag` as a `Service kind: original` line on the original-language
-    tracks. Set `muxing.original_flag: false` to stop writing the flag. Track names are unaffected,
-    so the `[Original]` suffix in a track's name stays either way.
+    tracks. Set `muxing.original_flag: false` to stop writing the flag without changing track
+    names or original-language labels.
 
 !!! note "`default_language` only sets the default-track flag"
-    `default_language` controls **which track carries the MKV `--default-track` flag**. Nothing else. It does not change track *selection* (that stays with `-l`/`--a-lang` and friends). It also does not touch which track carries the original flag: `--original-flag` still tags the *true* original-audio track. That is the point: you can make your player default to, say, Polish audio on an English-original title without altering the original marker. When the configured language is not present in the manifest, each track type falls back to its normal default rule described above.
+    `default_language` controls **which track carries the MKV `--default-track` flag**. Nothing else. It does not change track *selection* (that stays with `-l`/`--a-lang` and friends). It also does not affect the original flag: when enabled, `--original-flag` still tags the *true* original-audio track. That is the point: you can make your player default to, say, Polish audio on an English-original title without altering the original marker. When the configured language is not present in the manifest, each track type falls back to its normal default rule described above.
 
 !!! warning "`merge_video` collapses only the language dimension"
     `merge_video` groups video tracks by `(resolution, range, codec)` and merges them so that only **language** differs within a single file, with no re-encode and no concatenation. Different resolutions, ranges (SDR / HDR10 / HDR10+ / DV / HYBRID), and codecs (H.264 / H.265) **always** land in separate files. So `-r HYBRID,DV,HDR10,SDR --merge-video` gives one file *per range*, never a single fused file. English and French video of identical resolution, range, and codec gives one file that holds both video tracks. `merge_audio` works the same way for audio languages.
@@ -539,7 +442,7 @@ Two output files of one title never get the same name. When a name is already in
 title, with a `SAMPLE` tag at the end. The tag uses the separator of the output template.
 `--include-sample` cuts the sample with `mkvmerge`, so a title that muxes to MP4 gets no sample.
 
-```text title="A movie with --include-sample"
+```text title="A movie with --include-sample, --folder and a movie folder template"
 Some.Movie.2026.1080p.EXAMPLE.WEB-DL.H.264-TAG/
 ├── Some.Movie.2026.1080p.EXAMPLE.WEB-DL.H.264-TAG.mkv
 └── Sample/
@@ -563,15 +466,20 @@ tag_group_name: true
 tag_imdb_tmdb: true
 ```
 
-| Key | Type | Default | Effect |
-|---|---|---|---|
-| `tag` | str | `""` | The release-group tag used for `{tag}`. |
-| `tag_group_name` | bool | `true` | Write the group name (`config.tag`) into the MKV `Group` metadata tag. |
-| `tag_imdb_tmdb` | bool | `true` | Look up and embed IMDb / TMDB / TVDB external-ID tags in the MKV metadata (uses `tmdb_api_key` / `tvdb_api_key` / `simkl_client_id` when available). |
-
-unshackle writes the IDs as the Matroska `IMDB`, `TMDB`, and `TVDB2` tags. `TVDB2` values carry the
+The [tagging keys](../reference/configuration/output.md#tagging-naming-keys) give the type and default of `tag`, `tag_group_name` and `tag_imdb_tmdb`. unshackle writes the IDs as the Matroska `IMDB`, `TMDB`, and `TVDB2` tags. `TVDB2` values carry the
 entity prefix the [Matroska tagging spec](https://www.matroska.org/technical/tagging.html)
 requires: `series/73871` for a show, `movies/113` for a film.
+
+For additional release tags on Matroska movie and episode files, put `metadata.xml` in
+`directories.user_configs`. Each tag uses `<Simple><Name>…</Name><String>…</String></Simple>`:
+
+```xml
+<Tags><Tag><Simple><Name>ENCODER</Name><String>My Release</String></Simple></Tag></Tags>
+```
+
+An unreadable or malformed XML file warns and is skipped. With `mkvpropedit` installed, the MKV
+container header also gets mod muxer branding and updated track statistics. With `muxing.set_title`
+enabled, its title is the finished filename without the extension.
 
 You can override the tag per run without editing config:
 
@@ -596,77 +504,35 @@ By default unshackle transliterates non-ASCII characters into ASCII equivalents.
 unicode_filenames: true
 ```
 
-| Value | Result |
-|---|---|
-| `false` (default) | `기생충` → transliterated ASCII; accents stripped. |
-| `true` | Native characters preserved in filenames and folders, with the vowel and tone marks of languages such as Thai, Hindi and Bengali. |
-
-With each value, unshackle first normalises the name to Unicode NFC. A title that a service sends in composed form and in decomposed form gives the same name.
+The [`unicode_filenames` row](../reference/configuration/output.md#tagging-naming-keys) gives both values. A title that a service sends in composed form and in decomposed form gives the same name.
 
 Regardless of this setting, unshackle always removes or replaces a set of filesystem-unsafe and structural characters during sanitisation. For example, `/` and `;` become ` & `, and unshackle removes characters like `\ * ! ? , ' " < > | $ # ~`. This is why you must never put path-unsafe characters directly in a template. To change other text in a name, such as `&` to `and`, use [`filename_replacements`](../reference/configuration/output.md#filename_replacements).
 
 unshackle warns at startup about a template that contains `< > : " / \ | ? *`. It examines a folder template per path segment, so you can use `/` there as a directory separator.
 
+### Title replacements with `config_romaji.txt`
+
+For an exact title replacement rather than automatic transliteration, put `config_romaji.txt`
+in `directories.user_configs`. Write one `source|replacement` pair per line in UTF-8:
+
+```text
+物語|Monogatari
+```
+
+The source must match the full title or episode name, including case. The replacement runs
+after metadata enrichment and before title listing and output naming. Filename sanitisation still applies.
+
 ## Directory & filename configuration
 
-The `directories` config key relocates unshackle's working folders. You can move only the folders in the table below. unshackle protects the core package paths and silently ignores them if you try to override them.
-
-```yaml title="unshackle.yaml"
-directories:
-  downloads: "~/Media/unshackle"
-  temp: "/mnt/fast/unshackle-temp"
-  cache: "~/.cache/unshackle"
-  cookies: "~/.config/unshackle/cookies"
-  logs: "~/.config/unshackle/logs"
-```
-
-| Name | Purpose |
-|---|---|
-| `downloads` | Default output directory for finished files. |
-| `temp` | Working directory for in-progress downloads, muxing, and intermediate files. |
-| `cache` | Title/HTTP cache and update-check state. |
-| `cookies` | Per-service cookie files. |
-| `logs` | Log files. |
-| `exports` | Export JSONs. |
-| `services`, `vaults`, `fonts`, `commands` | Search paths for services, key-vault backends, bundled fonts, and CLI commands. |
-| `wvds`, `prds`, `dcsl` | Widevine devices, PlayReady devices, and DCSL data. |
-
-Paths can hold a `~` for expansion. unshackle protects the names `app_dirs`, `core_dir`, `namespace_dir`, `user_configs`, and `data`, so you cannot change them.
-
-### Filename patterns
-
-The `filenames` config key overrides the naming patterns for a handful of internal files. These are **not** your media output names. They are logs, temp files, and per-service configs.
-
-```yaml title="unshackle.yaml"
-filenames:
-  log: "unshackle_{name}_{time}.log"
-  chapters: "Chapters_{title}_{random}.txt"
-  subtitle: "Subtitle_{id}_{language}.srt"
-```
-
-| Name | Default | Where |
-|---|---|---|
-| `log` | `unshackle_{name}_{time}.log` | `directories.logs` |
-| `debug_log` | `unshackle_debug_{service}_{time}.jsonl` | `directories.logs` |
-| `config` | `config.yaml` | per-service directory |
-| `root_config` | `unshackle.yaml` | main config filename |
-| `chapters` | `Chapters_{title}_{random}.txt` | `directories.temp` |
-| `subtitle` | `Subtitle_{id}_{language}.srt` | `directories.temp` |
+The `directories` config key moves unshackle's working folders, such as `downloads`, `temp` and `cache`. The `filenames` config key changes the names of unshackle's own working files, such as logs and the chapters file; it does not change the names of your media files. The [Directories reference](../reference/configuration/directories.md) lists each folder and each file name, with its default.
 
 ### Chapters naming {#chapters-naming}
 
-When a title has chapters, unshackle writes them to an OGM chapters file (`filenames.chapters`) and passes it to the muxer. Unnamed chapters use the `chapter_fallback_name` template:
+When a title has chapters, unshackle writes them to an OGM chapters file (`filenames.chapters`) and passes it to the muxer. A chapter with no name gets the [`chapter_fallback_name`](../reference/configuration/output.md#tagging-naming-keys) template:
 
 ```yaml title="unshackle.yaml"
 chapter_fallback_name: "Chapter {i:02}"
 ```
-
-The fallback can hold two placeholders: `{i}` (chapter number, starting at 1) and `{j}` (which increments only for unnamed chapters). It permits standard format directives like `{i:02}`.
-
-## Removed & migrated options
-
-!!! warning "`scene_naming` was removed"
-    The old `scene_naming` option no longer exists. If it is present in your config, unshackle exits immediately with an error asking you to configure `output_template` instead. Migrate any scene-naming setup to the templates described on this page.
 
 ## Worked examples
 
@@ -824,4 +690,4 @@ how the optional (`?`) variables appear and disappear.
 ## See also
 
 - [Configuration File](../getting-started/configuration-file.md): the full `unshackle.yaml` structure.
-- [Downloading](downloading.md): the `dl` command and per-run flags like `-o`, `--folder`, `--tag`, and `--repack`.
+- [CLI reference](cli-reference.md#output-muxing-files): per-run output and muxing flags.

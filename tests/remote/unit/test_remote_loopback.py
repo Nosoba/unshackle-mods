@@ -7,7 +7,6 @@ import json
 import logging
 import threading
 from collections.abc import Callable, Iterator
-from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Semaphore, Thread
@@ -25,6 +24,7 @@ from tests.remote.sessions import stub_service_build
 from tests.remote.unit.test_tunnel import wait_until
 from unshackle.core import remote_channel, remote_service
 from unshackle.core.api import handlers, routes, session_store
+from unshackle.core.api.client_presence import LEFT_LIMIT
 from unshackle.core.api.errors import APIError
 from unshackle.core.api.handlers import api_key_authentication
 from unshackle.core.api.routes import cors_middleware, no_5xx_middleware, setup_routes
@@ -36,6 +36,7 @@ from unshackle.core.remote_protocol import CHANNEL_ROUTE, LOGS_ROUTE, PROMPT_ROU
 from unshackle.core.remote_service import RemoteError, RemoteService
 from unshackle.core.service import Service
 from unshackle.core.session import RnetSession, record_requests
+from unshackle.core.title_source import TitleSource
 from unshackle.core.titles.movie import Movie, Movies
 from unshackle.core.tracks import Audio, Chapters, Tracks
 from unshackle.core.tracks.track import Track
@@ -44,6 +45,7 @@ from unshackle.core.utilities import close_debug_logger, init_debug_logger
 pytestmark = pytest.mark.unit
 
 KEY = "loopback-key"
+OTHER_KEY = "other-key"
 CODE = "1234"
 
 
@@ -101,6 +103,8 @@ class StubService:
     def decrypts_samples(self, track: Any) -> bool:
         return False
 
+    fairplay_bridge = TitleSource.fairplay_bridge
+
 
 @pytest.fixture
 def server(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Iterator[SimpleNamespace]:
@@ -157,8 +161,13 @@ def server(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_
     stub_service_build(monkeypatch, lambda: StubService(beats))
 
     app = web.Application(middlewares=[record, cors_middleware, no_5xx_middleware, api_key_authentication])
-    app["config"] = {"users": [KEY]}
+    app["config"] = {"users": [KEY, OTHER_KEY]}
     setup_routes(app, remote_only=True)
+
+    async def close_store(_: web.Application) -> None:
+        await session_store.get_session_store().close()
+
+    app.on_cleanup.append(close_store)
     loop = asyncio.new_event_loop()
     runner = web.AppRunner(app)
     loop.run_until_complete(runner.setup())
@@ -219,10 +228,6 @@ def example_messages(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.name == "EXAMPLE"]
 
 
-def idle_seconds(entry: Any) -> float:
-    return (datetime.now(UTC) - entry.last_accessed).total_seconds()
-
-
 @pytest.mark.parametrize(
     "server,channel",
     [(True, "none"), (False, "refused"), (True, "failed")],
@@ -234,6 +239,7 @@ def test_a_remote_session_runs_end_to_end_over_http(
 ) -> None:
     """A client that does not open the channel, or whose upgrade is refused or fails, polls with the same replies."""
     caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(session_store.SessionStore, "_expired", lambda self, entry: False)
     if channel == "none":
         monkeypatch.setattr(WebSocketChannel, "open", lambda self, timeout=0: False)
     if channel == "failed":
@@ -481,8 +487,9 @@ def test_server_request_records_never_reach_the_remote_client(
     entries = [e for e in records if e.get("operation") == "http_request"]
     assert {"/v1/init", "/v1/init-rnet", "/v1/titles", "/v1/titles-rnet"} <= {e["request"]["path"] for e in entries}
     server_host = server.url.split("://")[1].rstrip("/")
+    assert all("body" not in e["response"] for e in entries)
     own = [e for e in entries if e["request"]["host"] == server_host and e["request"]["path"].endswith("/titles")]
-    assert own and all(isinstance(e["response"]["body"], dict) for e in own)
+    assert own and all((tmp_path / "server" / e["response"]["body_file"]).is_file() for e in own)
 
 
 def test_an_open_channel_keeps_the_session_alive(server: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -495,15 +502,17 @@ def test_an_open_channel_keeps_the_session_alive(server: SimpleNamespace, monkey
         session_id = service._session_id
         entry = store.peek(session_id)
         assert wait_until(lambda: entry.channel.attached, 5)
-        assert wait_until(lambda: idle_seconds(entry) > 3 * ttl, 10)
+        assert wait_until(lambda: entry.idle_seconds > 3 * ttl, 10)
         assert on_loop(server, store.cleanup_expired()) == 0
         assert store.peek(session_id) is entry
         assert count(server, "GET", SESSION_ROUTE, session_id) == 0
         assert count(server, "GET", LOGS_ROUTE) == count(server, "GET", PROMPT_ROUTE) == 0
 
-        service.close_channel()
+        monkeypatch.setitem(config.serve, "session_ttl", 300)
+        service.lifetime.close_channel()
         assert wait_until(lambda: not entry.channel.attached, 5)
-        assert wait_until(lambda: idle_seconds(entry) > 2 * ttl, 10)
+        assert on_loop(server, store.cleanup_expired()) == 0
+        entry.presence.seen_at -= LEFT_LIMIT + 1
         assert on_loop(server, store.cleanup_expired()) == 1
         assert store.peek(session_id) is None
         assert count(server, "GET", SESSION_ROUTE, session_id) == 0

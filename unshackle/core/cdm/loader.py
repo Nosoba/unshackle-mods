@@ -1,8 +1,8 @@
 """The CDM catalogue: what a device name in config is, and how to build it.
 
-A device is a ``remote_cdm`` entry or a local .prd or .wvd file. :func:`find_device` reads its DRM
-system from config without loading it, and :func:`load_cdm` builds it. Which name a service uses
-is the caller's choice (see ``choice.py``).
+A device is a ``remote_cdm`` entry, a local .prd or .wvd file, or a file of a DRM plugin (found by the
+plugin's device suffix in the device folders, then in the plugin's own devices). :func:`find_device` reads its DRM system from config without loading it,
+and :func:`load_cdm` builds it. Which name a service uses is the caller's choice (see ``choice.py``).
 """
 
 from __future__ import annotations
@@ -10,7 +10,10 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from importlib.resources.abc import Traversable
 
 log = logging.getLogger("cdm")
 
@@ -39,11 +42,11 @@ class Device:
     """A device config names: its DRM system, and its ``remote_cdm`` entry or its local file."""
 
     system: str
-    source: dict[str, Any] | Path
+    source: dict[str, Any] | Traversable
 
 
 def find_device(name: str, app_config: Any = None) -> Device | None:
-    """The device ``name`` names in ``remote_cdm`` or the device folders; None when there is none.
+    """The device ``name`` names in ``remote_cdm``, the device folders or a plugin's own devices; None when there is none.
 
     ``app_config`` is an API key's view of the config; None reads the config itself.
     """
@@ -59,11 +62,32 @@ def find_device(name: str, app_config: Any = None) -> Device | None:
         if path.is_file():
             return Device("playready", path)
     path = directories.wvds / f"{name}.wvd"
-    return Device("widevine", path) if path.is_file() else None
+    if path.is_file():
+        return Device("widevine", path)
+    from unshackle.core.plugins import plugins
+
+    for plugin in plugins().values():
+        if not plugin.device_suffix:
+            continue
+        file = f"{name}{plugin.device_suffix}"
+        for path in (directories.wvds / file, directories.prds / file):
+            if path.is_file():
+                return Device(plugin.id, path)
+        if plugin.devices and (bundled := plugin.devices() / file).is_file():
+            return Device(plugin.id, bundled)
+    return None
+
+
+def default_device(system: str | None) -> str | None:
+    """The device the DRM plugin ``system`` gives a service whose config names no device of that system."""
+    from unshackle.core.plugins import get
+
+    plugin = get(system)
+    return plugin.default_device if plugin else None
 
 
 def device_system(name: str, app_config: Any = None) -> str | None:
-    """``widevine`` or ``playready`` for the device ``name`` names, without loading it; None when there is none."""
+    """The DRM system of the device ``name`` names, without loading it; None when there is none."""
     device = find_device(name, app_config)
     return device.system if device else None
 
@@ -72,7 +96,6 @@ def load_cdm(
     cdm_name: str,
     *,
     service_name: str = "",
-    vaults: Any | None = None,
 ) -> Any:
     """Build the CDM a device name names: a remote CDM for a ``remote_cdm`` entry, else the local device.
 
@@ -82,11 +105,11 @@ def load_cdm(
     if device is None:
         raise ValueError(f"{cdm_name} does not exist or is not a file")
     if isinstance(device.source, dict):
-        return load_remote_cdm(cdm_name, device.source, device.system, service_name, vaults)
+        return load_remote_cdm(cdm_name, device.source, device.system, service_name)
     return load_local_cdm(cdm_name, device.system, device.source)
 
 
-def load_remote_cdm(name: str, entry: dict[str, Any], system: str, service_name: str, vaults: Any | None) -> Any:
+def load_remote_cdm(name: str, entry: dict[str, Any], system: str, service_name: str) -> Any:
     """Build a remote CDM from its ``remote_cdm`` entry."""
     from unshackle.core.config import config
 
@@ -104,12 +127,12 @@ def load_remote_cdm(name: str, entry: dict[str, Any], system: str, service_name:
                 raise ValueError(
                     f"No secret provided for DecryptLabs CDM '{name}' and no global decrypt_labs_api_key configured"
                 )
-        return DecryptLabsRemoteCDM(service_name=service_name, vaults=vaults, **cdm_api)
+        return DecryptLabsRemoteCDM(service_name=service_name, **cdm_api)
 
     if cdm_type == "custom_api":
         from unshackle.core.cdm.custom_remote_cdm import CustomRemoteCDM
 
-        return CustomRemoteCDM(service_name=service_name, vaults=vaults, **cdm_api)
+        return CustomRemoteCDM(service_name=service_name, **cdm_api)
 
     from unshackle.core.cdm.unprobed_remote_cdm import UnprobedPlayReadyRemoteCdm, UnprobedWidevineRemoteCdm
 
@@ -129,8 +152,14 @@ def load_remote_cdm(name: str, entry: dict[str, Any], system: str, service_name:
     )
 
 
-def load_local_cdm(name: str, system: str, path: Path) -> Any:
-    """Build a local CDM from its .prd or .wvd file."""
+def load_local_cdm(name: str, system: str, path: Traversable) -> Any:
+    """Build a local CDM from its .prd or .wvd file, or a plugin device file through its plugin."""
+    from unshackle.core.plugins import get
+
+    plugin = get(system)
+    if plugin is not None and plugin.load_device is not None:
+        return plugin.load_device(path)
+    assert isinstance(path, Path)
     if system == "playready":
         from pyplayready.cdm import Cdm as PlayReadyCdm
         from pyplayready.device import Device as PlayReadyDevice

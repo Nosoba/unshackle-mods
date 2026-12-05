@@ -1,6 +1,5 @@
 import asyncio
 import hashlib
-import importlib
 import json
 import logging
 import threading
@@ -218,6 +217,7 @@ HISTORY_FIELDS = (
     "completed_time",
     "output_files",
     "skipped_titles",
+    "already_present",
     "parameters",
     "error_message",
 )
@@ -354,12 +354,15 @@ def perform_download(
     title_id: str,
     params: dict[str, Any],
     progress_callback: ProgressSink | None = None,
+    *,
+    archive_scope: str = "api-unowned",
+    speed_limit: float | None = None,
 ) -> list[str]:
     """Do the synchronous download work for a job.
 
     ``params`` holds the API's form of the ``dl`` options; ``api_plan`` checks and casts them into the dl context,
     which feeds dl() and dl.result() as on the CLI. The service is built through its click cli like every other
-    server path.
+    server path. ``speed_limit`` is the job's share of serve's global_speed_limit.
     """
 
     from contextlib import redirect_stderr, redirect_stdout
@@ -379,6 +382,7 @@ def perform_download(
     # A service caches tokens under cache/<Service>/, keyed by service name only, so two jobs on
     # one service with different credentials would share a cache. When a per-job credential is set,
     # namespace the cache dir by a hash of it so the sessions can't cross.
+    archive_cache = config.directories.cache
     job_credential = params.get("credential")
     if job_credential:
         import hashlib
@@ -392,15 +396,17 @@ def perform_download(
         if params.pop(banned, None) is not None:
             log.warning(f"Ignoring '{banned}' in API download parameters; post-scripts are config-only")
 
+    from unshackle.core.api.api_proxy import job_providers
     from unshackle.core.api.handlers import DL_TRANSPORT_KEYS, instantiate_service, relay_label
     from unshackle.core.launch import launch
-    from unshackle.core.proxies.resolve import initialize_proxy_providers
     from unshackle.core.run_plan import RunStopped, api_plan
 
     ctx = api_plan(params, client_sent_keys(params)).context(dl.cli, service)
+    ctx.params["speed_limit"] = speed_limit
     launch(ctx, {"client_argv": f"{relay_label(params)} download job {job_id}"})
-    providers = initialize_proxy_providers(quiet=True) if params.get("server_proxy") is True else []
-    dl_instance = dl(ctx=ctx, proxy_providers=providers, **ctx.params)
+    dl_instance = dl(ctx=ctx, proxy_providers=job_providers(params), **ctx.params)
+    dl_instance.archive_scope = archive_scope
+    dl_instance.archive_cache = archive_cache
     # Per-request credential ("user:pass"); feed it into the map get_credentials() reads so a
     # client can authenticate without anything being persisted to disk. Without a profile,
     # get_credentials() falls back to "default", so store it there too rather than dropping it
@@ -467,7 +473,7 @@ def perform_download(
         log.error("Stderr: %s", redact_all(stderr_str))
         raise
 
-    # dl.result() reports a download-worker exception and returns normally, so the CLI exits cleanly.
+    # dl.result() reports a download-worker exception and returns it in the outcome, not raised.
     if outcome.error is not None:
         # segment URLs carry signed CDN tokens (hmac, session IDs) that redact_text does not match
         detail = redact_all(dl_instance.failure_lines(outcome.error)[1].strip())
@@ -786,9 +792,9 @@ class DownloadQueueManager:
         log.info(f"Executing download for job {job.job_id}")
 
         try:
-            from unshackle.core.api.job_admission import check_job_start
+            from unshackle.core.api.api_proxy import recheck
 
-            await asyncio.to_thread(check_job_start, job.service, job.parameters)
+            await asyncio.to_thread(recheck, job.service, job.parameters)
             output_files = await self.run_download_async(job)
             job.status = JobStatus.COMPLETED
             job.output_files = output_files
@@ -813,18 +819,25 @@ class DownloadQueueManager:
             raise
 
     def worker_speed_limit(self) -> float | None:
-        """Return one job worker's share of the locked global speed limit, or None when unset."""
-        requests_downloader = importlib.import_module("unshackle.core.downloaders.requests")
+        """Return one job worker's share of serve's global_speed_limit, or None when unset."""
+        from unshackle.core.config import config
+        from unshackle.core.downloaders import parse_speed_limit
 
-        limiter = requests_downloader.speed_limiter
-        if not (requests_downloader.speed_limit_locked and limiter):
-            return None
-        return limiter.rate / max(1, self.max_concurrent_downloads)
+        rate = parse_speed_limit(config.serve.get("global_speed_limit"))
+        return rate / max(1, self.max_concurrent_downloads) if rate else None
 
     async def run_download_async(self, job: DownloadJob) -> list[str]:
         """Invoke a job worker subprocess to do the download."""
+        owner = getattr(job, "owner_key", None)
         worker = await WorkerProcess.spawn(
-            JobPayload(job.job_id, job.service, job.title_id, job.parameters, self.worker_speed_limit())
+            JobPayload(
+                job.job_id,
+                job.service,
+                job.title_id,
+                job.parameters,
+                self.worker_speed_limit(),
+                archive_scope=f"api-{hashlib.sha256(owner.encode()).hexdigest()}" if owner else "api-unowned",
+            )
         )
         self._workers[job.job_id] = worker
 
@@ -927,11 +940,12 @@ async def shutdown_download_manager(_app: object) -> None:
 
 
 def busy_services() -> set[str]:
-    """Tags a hot reload must not swap: those with an unfinished job and those a live remote session uses."""
+    """Tags a hot reload must not swap: those with an unfinished job and those a remote session or its create uses."""
     from unshackle.core.api.session_store import get_session_store
     from unshackle.core.api.stats import stats
 
-    busy = {entry.service_tag for entry in get_session_store().list()}
+    store = get_session_store()
+    busy = {entry.service_tag for entry in store.list()} | store.pending_services
     if stats.mode != "remote_only":
         busy |= get_download_manager().busy_services()
     return busy

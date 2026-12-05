@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import random
@@ -10,11 +11,11 @@ import sys
 import time
 import uuid
 from collections.abc import Callable, Collection, Iterable, Sequence
-from concurrent import futures
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from functools import partial
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from threading import Lock
 from typing import TYPE_CHECKING, Any, TypedDict
 from urllib.parse import urlparse
@@ -31,9 +32,10 @@ from rich.rule import Rule
 from rich.spinner import Spinner
 from rich.table import Table
 
-from unshackle.core import binaries, login
+from unshackle.core import binaries, login, plugins, process_exit
 from unshackle.core.cdm.choice import choose_cdm
-from unshackle.core.cdm.detect import cdm_system, cdm_type_stub, is_playready_cdm, is_remote_cdm
+from unshackle.core.cdm.detect import cdm_label, cdm_system, cdm_type_stub, is_remote_cdm
+from unshackle.core.cdm.loader import default_device
 from unshackle.core.config import (
     cdm_entry_names_device,
     check_filename_replacements,
@@ -41,13 +43,14 @@ from unshackle.core.config import (
     resolve_cdm_name,
     resolve_decryption,
 )
-from unshackle.core.console import SyncLive, console, listing_panel, print_listing
+from unshackle.core.console import SyncLive, console, listing_panel, print_listing, title_rule
 from unshackle.core.constants import (
     DEFAULT_SAMPLE,
     DOWNLOAD_ALL_DRM,
     DOWNLOAD_CANCELLED,
     DOWNLOAD_LICENCE_ONLY,
     AnyTrack,
+    RunCancel,
     context_settings,
 )
 from unshackle.core.dl_options import DL_OPTION_ALIASES
@@ -58,17 +61,15 @@ from unshackle.core.downloaders import (
     retries_exhausted,
     set_speed_limit,
 )
-from unshackle.core.drm import (
-    WHOLE_FILE_DRM,
-    MonaLisa,
-    verify,
-)
-from unshackle.core.drm.key_resolution import ContentKeyResolver
+from unshackle.core.drm import held_key, own_cipher, verify
+from unshackle.core.drm.discovery import fairplay_only
+from unshackle.core.drm.key_resolution import ContentKeyResolver, needs_no_cdm_system
 from unshackle.core.drm.verify import has_encrypted_sample_entry
 from unshackle.core.events import events
 from unshackle.core.export_name import season_episodes
 from unshackle.core.export_writer import ExportWriter
 from unshackle.core.launch import LaunchKeys, launch, load_service_config
+from unshackle.core.music.renderer import MusicRenderer
 from unshackle.core.mux_step import mux_title
 from unshackle.core.placement import SAMPLE_DIR, Placement, sample_name
 from unshackle.core.providers.tvdb import SEASON_TYPES
@@ -87,11 +88,11 @@ from unshackle.core.services import ROUTING_PARAMS, Services
 from unshackle.core.temp import low_free_space, temp_root, with_task_temp
 from unshackle.core.title_metadata import Enrichment, TitleMetadata, apply_enrich
 from unshackle.core.title_source import KeyArrival, TitleSource
-from unshackle.core.titles import Movie, Movies, Series, Song, Title_T
+from unshackle.core.titles import Movie, Movies, Music, Series, Song, Title_T
 from unshackle.core.titles.episode import Episode
 from unshackle.core.tracks import Audio, Subtitle, Tracks, Video
 from unshackle.core.tracks.attachment import Attachment
-from unshackle.core.tracks.selection import Skip, TrackSelection, generated_dv_ranges
+from unshackle.core.tracks.selection import Kept, Skip, TrackSelection, generated_dv_ranges
 from unshackle.core.tracks.subtitle_convert import PYCAPTION_WRITERS, SUBSTATION, build_ass_style
 from unshackle.core.tracks.track import Track, assert_fragments_decrypted, fix_data_reference_indexes
 from unshackle.core.utilities import (
@@ -317,16 +318,25 @@ def take_unmuxable_audio(tracks: Tracks) -> list[Audio]:
 
 
 def cdm_summary(cdm: Any) -> dict[str, Any]:
-    """The loaded CDM's DRM system, whether it is remote, its device and its security level, for the load log."""
-    drm_type = "PlayReady" if is_playready_cdm(cdm) else "Widevine"
+    """The loaded CDM's DRM system, whether it is remote, its device and any security level, for the load log.
+
+    A plugin CDM gives its ``device_name``, else the plugin label.
+    """
+    system = cdm_system(cdm)
+    drm_type = cdm_label(cdm)
     remote = is_remote_cdm(cdm)
     if remote:
         device = getattr(cdm, "label", None) or cdm.device_name
-    elif drm_type == "Widevine":
-        device = str(cdm.system_id)
-    else:
+    elif plugins.get(system):
+        device = getattr(cdm, "device_name", None) or drm_type
+    elif system == "playready":
         device = cdm.certificate_chain.get_name() if cdm.certificate_chain else "Unknown"
-    return {"drm_type": drm_type, "remote": remote, "device": device, "security_level": cdm.security_level}
+    else:
+        device = str(cdm.system_id)
+    summary = {"drm_type": drm_type, "remote": remote, "device": device}
+    if hasattr(cdm, "security_level"):
+        summary["security_level"] = cdm.security_level
+    return summary
 
 
 def apply_service_dl_overrides(ctx: click.Context, service_dl_config: dict[str, Any], log: logging.Logger) -> None:
@@ -373,7 +383,11 @@ def download_tracks_in_passes(
     failure's cancel silently drop the others, unrecorded), with the event cleared before each.
     Video/audio failures stay fatal. This function clears the event on entry (stale cancel from a
     prior title) and on exit (never leave it set for later code). A Ctrl+C leaves it set: a second
-    Ctrl+C while the pool waits must not let the tracks that still run carry on.
+    Ctrl+C while the pool waits must not let the tracks that still run carry on. It also sets ``RunCancel``,
+    which ends each wait of a track for a remote server, so a lost remote session opens no new one.
+
+    The pool reports through a queue: Ctrl+C in ``futures.wait`` can leave the lock of a future held, and its track
+    then never ends.
 
     ``run_one(track, index)`` downloads a single track. ``on_subtitle_skipped(track)`` records a
     subtitle whose download raised (handled here).
@@ -386,30 +400,56 @@ def download_tracks_in_passes(
     else:
         primary, skippable = indexed, []
 
-    interrupted = False
+    outcomes: SimpleQueue[BaseException | None] = SimpleQueue()
+    error: BaseException | None = None
+
+    def run(track: AnyTrack, i: int) -> None:
+        """A track that ends in a process that stops did not finish, and a job worker gets no KeyboardInterrupt for it."""
+        try:
+            run_one(track, i)
+        finally:
+            if process_exit.stopping():
+                raise KeyboardInterrupt
+
+    def download(track: AnyTrack, i: int) -> None:
+        try:
+            run(track, i)
+        except BaseException as e:
+            outcomes.put(e)
+        else:
+            outcomes.put(None)
+
     try:
         with ThreadPoolExecutor(max_concurrent) as pool:
-            pending = {pool.submit(run_one, track, i) for i, track in primary}
             try:
-                # timed: on Windows an untimed wait holds Ctrl+C back until a track ends
-                while pending:
-                    done, pending = futures.wait(pending, timeout=0.5, return_when=futures.FIRST_COMPLETED)
-                    for download in done:
-                        download.result()  # a video/audio failure is fatal
+                for i, track in primary:
+                    pool.submit(download, track, i)
+                left = len(primary)
+                while left:
+                    # timed: on Windows an untimed wait holds Ctrl+C back until a track ends
+                    with contextlib.suppress(Empty):
+                        failure = outcomes.get(timeout=0.5)
+                        left -= 1
+                        error = error or failure
+                        if isinstance(error, KeyboardInterrupt):
+                            raise error
             except KeyboardInterrupt:
                 # Ctrl+C reaches only this thread; the pool exit waits for the tracks unless they see the cancel
-                interrupted = True
+                RunCancel.pressed = True
                 DOWNLOAD_CANCELLED.set()
                 raise
+
+        if error:
+            raise error  # a video/audio failure is fatal
 
         for i, track in skippable:
             DOWNLOAD_CANCELLED.clear()
             try:
-                run_one(track, i)
+                run(track, i)
             except Exception:
                 on_subtitle_skipped(track)
     finally:
-        if not interrupted:
+        if not RunCancel.pressed:
             DOWNLOAD_CANCELLED.clear()  # never leave a failed track's cancel set for later code
 
 
@@ -1081,6 +1121,18 @@ class dl:
         help="Create separate output files per audio codec instead of merging all audio.",
     )
     @click.option(
+        "--skip-existing",
+        is_flag=True,
+        default=False,
+        help="Skip resolved variants recorded in the completion archive (does not check files on disk).",
+    )
+    @click.option(
+        "--force",
+        is_flag=True,
+        default=False,
+        help="Bypass the completion archive check for this run.",
+    )
+    @click.option(
         "--merge-video",
         "merge_video",
         is_flag=True,
@@ -1098,7 +1150,7 @@ class dl:
         "--wanted",
         type=SEASON_RANGE,
         default=None,
-        help="Wanted episodes, e.g. `S01-S05,S07`, `S01E01-S02E03`, `S02-S02E03`, etc. Music uses track numbers, e.g. `1-5`, `1,3,7`, or `2x3` for disc 2 track 3. Defaults to all.",
+        help="Wanted episodes, e.g. `S01-S05,S07`, `S01E01-S02E03`, `S02-S02E03`, etc. Music uses the numbers of the track list, e.g. `1-5`, `1,3,7`, or `2x3` for disc 2 track 3. Defaults to all.",
     )
     @click.option(
         "--season-override",
@@ -1137,6 +1189,12 @@ class dl:
         type=click.IntRange(min=1),
         default=None,
         help="Download only the N most recent episodes available.",
+    )
+    @click.option(
+        "--max-downloads",
+        type=click.IntRange(min=1),
+        default=None,
+        help="Stop after N titles have downloaded. A skipped title, or a title already in the completion archive, does not count.",
     )
     @click.option(
         "-vl",
@@ -1349,20 +1407,20 @@ class dl:
         default=None,
         help="Add a delay between each Title download to act more like a real device. "
         "Use --slow for a 60-120s delay, or --slow MIN-MAX (e.g., --slow 20-40) for a custom range. "
-        "Minimum delay is 20 seconds.",
+        "MIN must be at least 5 seconds.",
     )
     @click.option(
         "--list",
         "list_",
         is_flag=True,
         default=False,
-        help="Skip downloading and list available tracks and what tracks would have been downloaded.",
+        help="List every track of each title, then stop before track selection.",
     )
     @click.option(
         "--list-titles",
         is_flag=True,
         default=False,
-        help="Skip downloading, only list available titles that would have been downloaded.",
+        help="List every title the service returned, then stop. -w and --latest-episode(s) do not apply.",
     )
     @click.option(
         "--skip-dl", "--keys", is_flag=True, default=False, help="Skip downloading while still retrieving the decryption keys."
@@ -1420,6 +1478,12 @@ class dl:
         is_flag=True,
         default=False,
         help="Put TV show episodes in their own folder (off by default).",
+    )
+    @click.option(
+        "--no-folder",
+        is_flag=True,
+        default=False,
+        help="Write the files directly in the output directory, with no title folder. Overrides --folder.",
     )
     @click.option(
         "--no-source", is_flag=True, default=False, help="Disable the source tag from the output file name and path."
@@ -1562,6 +1626,7 @@ class dl:
     )
     @click.pass_context
     def cli(ctx: click.Context, **kwargs: Any) -> dl:
+        ctx.with_resource(process_exit.unwinding())
         return dl(ctx, **kwargs)
 
     keys: ContentKeyResolver
@@ -1604,9 +1669,12 @@ class dl:
         # report which weren't available without parsing the console output. See SkippedSubtitle.
         self.skipped_subtitles: list[SkippedSubtitle] = []
         self.skipped_titles: list[SkippedTitle] = []
+        self.already_present: list[dict[str, Any]] = []
+        self.archive_scope = "cli"
+        self.archive_cache: Path | None = None
         # result() catches a download-worker failure, reports it, and returns rather than
-        # re-raising (so the CLI still exits cleanly). Keep it so an embedding caller (the API
-        # worker) can tell the title did not complete instead of reading it as a success.
+        # re-raising, so later code can tell the title did not complete: cli_result exits 1
+        # on it, and the API worker reads it from the outcome.
         self.download_error: BaseException | None = None
 
         if not config.output_template:
@@ -1800,9 +1868,9 @@ class dl:
             if self.cdm:
                 cdm_info = cdm_summary(self.cdm)
                 where = " Remote" if cdm_info["remote"] else ""
-                self.log.info(
-                    f"Loaded {cdm_info['drm_type']}{where} CDM: {cdm_info['device']} (L{cdm_info['security_level']})"
-                )
+                level = cdm_info.get("security_level")
+                tier = f" (L{level})" if isinstance(level, int) else f" ({level})" if level else ""
+                self.log.info(f"Loaded {cdm_info['drm_type']}{where} CDM: {cdm_info['device']}{tier}")
                 log_event("load_cdm", level="INFO", service=self.service, context={"cdm": cdm_info})
 
         if ctx.params.get("local_proxy"):
@@ -1866,7 +1934,14 @@ class dl:
 
         # needs to be added this way instead of @cli.result_callback to be
         # able to keep `self` as the first positional
-        self.cli._result_callback = self.result
+        self.cli._result_callback = self.cli_result
+
+    def cli_result(self, *args: Any, **kwargs: Any) -> RunOutcome:
+        """Run :meth:`result` for the CLI and exit 1 when a download failed, unless a signal already stops the run."""
+        outcome = self.result(*args, **kwargs)
+        if outcome.error is not None and not process_exit.stopping():
+            sys.exit(1)
+        return outcome
 
     def apply_romaji(self, titles: Any) -> None:
         """Force rename titles based on config_romaji.txt map."""
@@ -1949,6 +2024,7 @@ class dl:
         no_proxy_download: bool,
         proxy_download: str | None,
         folder: bool,
+        no_folder: bool,
         no_source: bool,
         no_mux: bool,
         sample: tuple[int, int] | None,
@@ -1962,7 +2038,7 @@ class dl:
         best_available: bool,
         dl_sub: str | None,
         dl_sub_proxy: str | None,
-        speed_limit: str | None = None,
+        speed_limit: str | float | None = None,
         split_audio: bool | None = None,
         merge_video: bool | None = None,
         real_video_bitrate: bool = False,
@@ -1972,9 +2048,13 @@ class dl:
         no_postscript: bool = False,
         all_drm: bool = False,
         generate_dv: bool = False,
+        skip_existing: bool = False,
+        force: bool = False,
+        max_downloads: int | None = None,
         *_: Any,
         **__: Any,
     ) -> RunOutcome:
+        RunCancel.pressed = False
         if all_drm:
             DOWNLOAD_ALL_DRM.set()
         else:
@@ -1988,7 +2068,7 @@ class dl:
         if self.cdm_override and service.key_arrival is KeyArrival.EXPORT:
             self.log.warning("--cdm is ignored: an import uses the keys in the export")
         self._remote_service = service.key_source
-        start_time = time.time()
+        start_time = time.monotonic()
 
         lang, lang_excl = partition_exclusions(lang)
         v_lang, v_lang_excl = partition_exclusions(v_lang)
@@ -2131,6 +2211,7 @@ class dl:
                 cookies = login.get_cookie_jar(self.service, self.profile)
                 credential = login.get_credentials(self.service, self.profile)
                 service.authenticate(cookies, credential)
+                service.cookie_file = getattr(cookies, "filename", None)
                 if cookies or credential:
                     self.log.info("Authenticated with Service")
                     log_event(
@@ -2201,7 +2282,7 @@ class dl:
 
         self.apply_romaji(titles)
 
-        console.print(Padding(Rule(f"[rule.text]{titles.__class__.__name__}: {titles}"), (1, 2)))
+        console.print(Padding(title_rule(f"{titles.__class__.__name__}: {titles}"), (1, 2)))
         print_listing(titles.tree(verbose=list_titles))
 
         if list_titles:
@@ -2214,7 +2295,7 @@ class dl:
         if select_titles and isinstance(titles, Movies) and len(titles) > 1:
             console.print(Padding(Rule("[rule.text]Select Titles"), (1, 2)))
 
-            selection_start = time.time()
+            selection_start = time.monotonic()
             selected_idx = select_multiple(
                 [str(movie) for movie in titles],
                 minimal_count=1,
@@ -2224,7 +2305,7 @@ class dl:
             if not selected_idx:
                 console.print(Padding(":x: Selection Cancelled...", (0, 5, 1, 5)))
                 return self.outcome()
-            start_time += time.time() - selection_start
+            start_time += time.monotonic() - selection_start
 
             keep = set(selected_idx)
             for i in range(len(titles) - 1, -1, -1):
@@ -2271,7 +2352,7 @@ class dl:
                 if current_season_header_idx != -1:
                     dependencies[current_season_header_idx].append(current_ui_idx)
 
-            selection_start = time.time()
+            selection_start = time.monotonic()
 
             selected_ui_idx = select_multiple(
                 selection_titles,
@@ -2286,7 +2367,7 @@ class dl:
                 console.print(Padding(":x: Selection Cancelled...", (0, 5, 1, 5)))
                 return self.outcome()
 
-            selection_end = time.time()
+            selection_end = time.monotonic()
             start_time += selection_end - selection_start
 
             selected_idx = []
@@ -2312,6 +2393,35 @@ class dl:
             self.log.info(f"Latest episode mode: Selecting {picked}")
             # replaces -w; a base SxE key selects every part of a split episode
             wanted = [f"{season}x{number}" for season, number in latest_keys]
+
+        from unshackle.core.download_archive import DownloadArchive, archive_entries
+
+        archive = (
+            DownloadArchive(self.archive_cache or config.directories.cache, self.archive_scope)
+            if skip_existing and self.archive_scope != "api-unowned"
+            else None
+        )
+        archive_options = {
+            "sample": sample,
+            "skip_dl": skip_dl,
+            "no_mux": no_mux,
+            "video_only": video_only,
+            "audio_only": audio_only,
+            "subs_only": subs_only,
+            "chapters_only": chapters_only,
+            "no_video": no_video,
+            "no_audio": no_audio,
+            "no_subs": no_subs,
+            "no_chapters": no_chapters,
+            "no_attachments": no_attachments,
+            "audio_description_only": audio_description_only,
+            "forced_subs_only": forced_subs_only,
+            "cdm_only": cdm_only,
+            "list_": list_,
+            "list_titles": list_titles,
+            "skip_subtitle_errors": skip_subtitle_errors,
+            "generate_dv": generate_dv,
+        }
 
         selection = TrackSelection(
             quality=quality,
@@ -2393,9 +2503,24 @@ class dl:
             if not mux_skipped(no_mux, title):
                 settle_post_script_group(title)
 
+        header_music = titles if isinstance(titles, Music) else None
+
+        def redraw_header(audio: Sequence[Audio]) -> None:
+            """Draw the release header again, once, when the first chosen audio track changes its Quality row."""
+            nonlocal header_music
+            if header_music is not None and audio:
+                if header := MusicRenderer().redraw_header(header_music, audio):
+                    print_listing(header)
+                header_music = None
+
+        downloaded = 0
         for i, title in enumerate(titles):
             if not title_wanted(title, wanted):
                 continue
+            if max_downloads and downloaded >= max_downloads:
+                self.log.info(f"Reached --max-downloads {max_downloads}: stopping before {title}")
+                break
+            published = len(self.completed_files)
 
             if isinstance(title, Episode):
                 if season_override is not None:
@@ -2433,8 +2558,8 @@ class dl:
                 else:
                     progress_sink({"title": getattr(title, "name", None) or str(title)})
 
-            title_rule = f"Track {title.track:02}: {title.name}" if isinstance(title, Song) else str(title)
-            console.print(Padding(Rule(f"[rule.text]{title_rule}"), (1, 2)))
+            heading = f"Track {title.listing_number[1]:02}: {title.name}" if isinstance(title, Song) else str(title)
+            console.print(Padding(title_rule(heading), (1, 2)))
 
             metadata.search(title, listing=list_ or list_titles)
 
@@ -2585,6 +2710,7 @@ class dl:
                 )
 
             if list_:
+                redraw_header([audio for audio in title.tracks.audio if not acodec or audio.codec in acodec])
                 available_tracks, _ = title.tracks.tree()
                 print_listing(listing_panel(available_tracks, "Available Tracks"))
                 self.cleanup_temp_files(temp_external_subs)
@@ -2595,12 +2721,33 @@ class dl:
             elif proxy_download:
                 console.log(f"Using a separate proxy for downloads: {mask_proxy(proxy_download)}")
 
-            outcome = selection.select(title, service.NO_SUBTITLES)
+            outcome = self.select_licensable(selection, title, service)
             if isinstance(outcome, Skip):
                 self.cleanup_temp_files(temp_external_subs)
                 skip_title(title, outcome.reason, outcome.kind_only)
                 continue
+            redraw_header(title.tracks.audio)
             range_ = outcome.ranges
+
+            receipt_entries = archive_entries(self.service, title, archive_options) if archive else []
+            if archive and receipt_entries and not force and archive.contains(receipt_entries):
+                self.already_present.append(
+                    {
+                        "service": self.service,
+                        "title_id": title.id,
+                        "title": str(title),
+                        "reason": "already_present",
+                        "variants": [
+                            {"quality": entry.quality, "range": entry.range, "codec": entry.codec}
+                            for entry in receipt_entries
+                        ],
+                    }
+                )
+                self.log.info(f"Already present in completion archive: {title}")
+                if progress_sink:
+                    progress_sink({"already_present": list(self.already_present)})
+                settle_post_script_group(title)
+                continue
 
             selected_tracks, tracks_progress_callables = title.tracks.tree(add_progress=True)
 
@@ -2638,11 +2785,6 @@ class dl:
                     list(title.tracks), tracks_progress_callables, progress_sink
                 )
 
-            drm_pending = [track for track in title.tracks if getattr(track, "needs_drm_loading", False)]
-            if drm_pending:
-                with ThreadPoolExecutor(min(16, len(drm_pending))) as drm_pool:
-                    list(drm_pool.map(lambda track: track.load_drm_if_needed(service), drm_pending))
-
             download_table = Table.grid()
             download_table.add_row(selected_tracks)
 
@@ -2652,13 +2794,10 @@ class dl:
                 self.cdm = cdm_type_stub(server_cdm_type)
                 if self._remote_service.key_arrival is KeyArrival.EXPORT:
                     self.log.info("Using keys from the export; no CDM required")
-                elif (keyed := [*title.tracks.videos, *title.tracks.audio]) and all(
-                    track.drm and all(isinstance(drm, WHOLE_FILE_DRM) for drm in track.drm) for track in keyed
-                ):
+                elif needs_no_cdm_system([*title.tracks.videos, *title.tracks.audio]):
                     self.log.info("Using keys from the server; no local CDM required")
                 else:
-                    server_system = "PlayReady" if server_cdm_type == "playready" else "Widevine"
-                    self.log.info(f"Using server CDM ({server_system}); no local CDM required")
+                    self.log.info(f"Using server CDM ({cdm_label(self.cdm)}); no local CDM required")
 
             video_tracks = title.tracks.videos
             if video_tracks and not server_cdm_type:
@@ -2708,7 +2847,7 @@ class dl:
 
             disk_check = None if skip_dl or sample else DiskCheck(title.tracks, self.log.warning)
 
-            dl_start_time = time.time()
+            dl_start_time = time.monotonic()
 
             try:
                 with SyncLive(Padding(download_table, (1, 5)), console=console, refresh_per_second=20):
@@ -2722,6 +2861,8 @@ class dl:
                         progress_callables: list[partial],
                         disk_check: DiskCheck | None,
                     ) -> None:
+                        # read before the download, whose decrypt of a held-key DRM clears track.drm
+                        held = next((drm for drm in track.drm or [] if held_key(drm)), None)
                         track.download(
                             session=track.session or service.session,
                             no_proxy_download=no_proxy_download,
@@ -2734,12 +2875,10 @@ class dl:
                             progress=progress_callables[i],
                             on_segments=disk_check.add_segments if disk_check else None,
                             sample_decrypter=service.sample_decrypter(track),
+                            fairplay_bridge=service.fairplay_bridge() is not None,
                         )
-                        # DRM-free and HLS-ClearKey tracks never reach prepare_drm, so export here.
-                        # drm=None on purpose: licensed tracks already recorded their DRM/keys
-                        # in prepare_drm, and record merges via setdefault.
                         if self.export:
-                            self.export.record(title, track)
+                            self.export.record(title, track, held)
 
                     def on_subtitle_skipped(track: Subtitle, *, title: Title_T) -> None:
                         lang = str(track.language)
@@ -2799,8 +2938,8 @@ class dl:
                     self.export.log_summary()
                 return self.outcome()
             except Exception as e:  # noqa
-                # Reported and swallowed (no re-raise) so the CLI exits cleanly; keep it so the
-                # API worker sees the title failed rather than completing with no output.
+                # Reported and swallowed (no re-raise): cli_result exits 1 on it, and the API
+                # worker reads it from the outcome rather than completing with no output.
                 self.download_error = e
                 console.print(Padding(Group(*self.failure_lines(e)), (1, 5)))
                 if not isinstance(e, click.ClickException) and not retries_exhausted(e):
@@ -2921,8 +3060,7 @@ class dl:
                             drm = track.get_drm_for_cdm(self.cdm)
                             if drm and hasattr(drm, "decrypt"):
                                 self.keys.decrypt_verified(drm, track.path, prepare_drm_for(track), track=track)
-                                if not isinstance(drm, MonaLisa):
-                                    # MonaLisa decrypts per segment; its decrypt() here is a no-op
+                                if not own_cipher(drm):
                                     assert_fragments_decrypted(track.path)
                                     has_decrypted = True
                                 events.emit(events.Types.TRACK_REPACKED, track=track)
@@ -3007,7 +3145,7 @@ class dl:
                 placement = Placement(
                     title,
                     root=self.output_dir or config.directories.downloads,
-                    no_folder=not folder,
+                    no_folder=no_folder or not folder,
                     no_source=no_source,
                     sample=bool(sample),
                 )
@@ -3133,6 +3271,9 @@ class dl:
                             post_script_folders.append(final_path.parent)
                     settle_post_script_group(title)
 
+                if archive and receipt_entries and not skip_mux and outputs:
+                    archive.record(receipt_entries)
+
                 title_dl_time = time_elapsed_since(dl_start_time)
                 downloaded_label = "Track" if isinstance(title, Song) else "Title"
                 console.print(
@@ -3144,6 +3285,8 @@ class dl:
 
                 if progress_sink:
                     progress_sink({"output_files": [str(p) for p in self.completed_files]})
+            if skip_dl or len(self.completed_files) > published:
+                downloaded += 1
 
             if service.login_cookies is not None:
                 cookie_file = login.get_cookie_path(self.service, self.profile)
@@ -3174,6 +3317,52 @@ class dl:
 
         console.print(Padding(f"Processed all titles in [progress.elapsed]{dl_time}", (0, 5, 1, 5)))
         return self.outcome()
+
+    def select_licensable(self, selection: TrackSelection, title: Title_T, service: TitleSource) -> Kept | Skip:
+        """Select the tracks of ``title`` and load their deferred DRM.
+
+        A selected video or audio track with no DRM that is FairPlay-only leaves the candidates and the selection runs
+        again; each pass removes a track, so the loop ends. A FairPlay bridge hook keeps the HLS ones, as DASH has no
+        bridge. An import has the keys of such a track in its export. A kind that loses each of its tracks skips the
+        title.
+        """
+        hook = service.fairplay_bridge() is not None
+        gate = service.key_arrival is not KeyArrival.EXPORT
+        reason = "DASH has no FairPlay bridge" if hook else f"{self.service} has no FairPlay bridge hook"
+
+        def prepare(track: AnyTrack) -> bool:
+            track.load_drm_if_needed(service)
+            return (
+                gate
+                and isinstance(track, (Video, Audio))
+                and (not hook or track.descriptor is Track.Descriptor.DASH)
+                and not track.drm
+                and fairplay_only(track, service.session)
+            )
+
+        candidates = Tracks(title.tracks)
+        probed: dict[str, bool] = {}
+        while True:
+            outcome = selection.select(title, service.NO_SUBTITLES)
+            if isinstance(outcome, Skip):
+                break
+            if pending := [track for track in title.tracks if track.id not in probed]:
+                with ThreadPoolExecutor(min(16, len(pending))) as pool:
+                    probed.update(zip((track.id for track in pending), pool.map(prepare, pending), strict=True))
+            if not any(probed[track.id] for track in title.tracks):
+                break
+            title.tracks = Tracks(candidates)
+            title.tracks.videos = [video for video in title.tracks.videos if not probed.get(video.id)]
+            title.tracks.audio = [audio for audio in title.tracks.audio if not probed.get(audio.id)]
+        if left_out := [track for track in candidates if probed.get(track.id)]:
+            count = len(left_out)
+            self.log.info(f"Left out {count} FairPlay-only track{'s' * (count != 1)}: {reason}")
+        if isinstance(outcome, Skip):
+            return outcome
+        for kind, track_type, tracks in (("video", Video, title.tracks.videos), ("audio", Audio, title.tracks.audio)):
+            if not tracks and any(isinstance(track, track_type) for track in left_out):
+                return Skip(f"Each selected {kind} track is FairPlay-only: {reason}")
+        return outcome
 
     def write_sample(self, source: Path, title: Title_T, media_info: MediaInfo) -> None:
         """Cut a 60 second sample from a finished file into a ``Sample`` folder next to it.
@@ -3249,14 +3438,18 @@ class dl:
         verify.DECRYPT_HOOK = self.keys.decrypt_verified
 
     def cdm_for(self, system: str, quality: int | None = None) -> object | None:
-        """Get the CDM for one DRM system, ``widevine`` or ``playready``.
+        """Get the CDM for one DRM system, ``widevine``, ``playready`` or a DRM plugin id.
 
         A quality key that names one device applies to both DRM systems. When that device is for
-        the other system, the ``widevine`` or ``playready`` config key selects the device.
+        the other system, the ``widevine`` or ``playready`` config key selects the device. A plugin system
+        that the config names no device of gets the plugin's default device.
         """
         cdm = self.get_cdm(self.service, self.profile, drm=system, quality=quality)
         if quality and cdm_system(cdm) != system:
             cdm = self.get_cdm(self.service, self.profile, drm=system)
+        if cdm_system(cdm) != system and (name := default_device(system)):
+            self.log.debug(f"Using the default {system} device {name}")
+            cdm = self.load_named_cdm(self.service, self.profile, name)
         return cdm
 
     def cdm_from_service_entry(self) -> bool:
@@ -3352,15 +3545,20 @@ class dl:
                 if not cdm_name:
                     return None
 
-        from unshackle.core.cdm import load_cdm
-
         if not isinstance(cdm_name, str):
-            return load_cdm(cdm_name, service_name=service, vaults=self.vaults)
+            from unshackle.core.cdm import load_cdm
+
+            return load_cdm(cdm_name, service_name=service)
+        return self.load_named_cdm(service, profile, cdm_name)
+
+    def load_named_cdm(self, service: str, profile: str | None, cdm_name: str) -> Any:
+        """The CDM of the device name ``cdm_name``, loaded once per service and profile."""
+        from unshackle.core.cdm import load_cdm
 
         cdm_cache: dict[tuple[str, str | None, str], Any] = getattr(self, "_cdm_cache", {})
         self._cdm_cache = cdm_cache
 
         cache_key = (service, profile, cdm_name)
         if cache_key not in cdm_cache:
-            cdm_cache[cache_key] = load_cdm(cdm_name, service_name=service, vaults=self.vaults)
+            cdm_cache[cache_key] = load_cdm(cdm_name, service_name=service)
         return cdm_cache[cache_key]

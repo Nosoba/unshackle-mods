@@ -1,6 +1,5 @@
 """The dl option table: which dl options the REST API takes, their API defaults, and what a remote client forwards."""
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, get_args
 
@@ -44,6 +43,7 @@ DL_OPTIONS: dict[str, ApiOption | None] = {
     "wanted": ApiOption([]),
     "latest_episode": ApiOption(False),
     "latest_episodes": ApiOption(None),
+    "max_downloads": ApiOption(None),
     "lang": ApiOption(["best"], remote="langs"),
     "v_lang": ApiOption([], remote="langs"),
     "a_lang": ApiOption([], remote="langs"),
@@ -52,6 +52,8 @@ DL_OPTIONS: dict[str, ApiOption | None] = {
     "require_video": ApiOption([]),
     "require_subs": ApiOption([]),
     "skip_missing": ApiOption(False),
+    "skip_existing": ApiOption(False),
+    "force": ApiOption(False),
     "forced_subs": ApiOption(False, remote="flag"),
     "forced_subs_only": ApiOption(False),
     "forced_s_lang": ApiOption([]),
@@ -81,6 +83,7 @@ DL_OPTIONS: dict[str, ApiOption | None] = {
     "no_proxy_download": ApiOption(False),
     "proxy_download": ApiOption(None),
     "folder": ApiOption(False),
+    "no_folder": ApiOption(False),
     "no_source": ApiOption(False),
     "no_mux": ApiOption(False),
     "season_override": ApiOption(None),
@@ -162,18 +165,3 @@ def cast_dl_params(cli: click.Command, params: dict[str, Any]) -> dict[str, Any]
         name = (e.param.name if e.param else None) or ""
         key = DL_OPTION_API_NAMES.get(name, name)
         raise click.BadParameter(f"Invalid {key}: {e.message}") from e
-
-
-def remote_dl_params(params: Mapping[str, Any]) -> dict[str, Any]:
-    """The ``dl_params`` a remote client sends when it creates a remote session, from its dl context params.
-
-    An empty list is sent as-is, because only an absent key falls back to the dl default on the server.
-    """
-    sent: dict[str, Any] = {}
-    for key, option in FORWARDED_DL_PARAMS:
-        if option.remote == "flag":
-            if key in params:
-                sent[key] = bool(params[key])
-        elif params.get(key) is not None:
-            sent[key] = [c.name if option.remote == "audio_codecs" else str(c) for c in params[key]]
-    return sent

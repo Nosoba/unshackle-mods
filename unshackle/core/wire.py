@@ -16,6 +16,7 @@ import json
 import logging
 import re
 from collections.abc import Callable, Iterable
+from contextlib import suppress
 from datetime import date as date_
 from enum import Enum
 from pathlib import Path
@@ -27,13 +28,16 @@ import requests
 from langcodes import Language
 from pywidevine.pssh import PSSH as WidevinePSSH
 
+from unshackle.core import plugins
 from unshackle.core.config import config
 from unshackle.core.constants import AUDIO_CODEC_MAP, DYNAMIC_RANGE_MAP, VIDEO_CODEC_MAP
-from unshackle.core.drm import WHOLE_FILE_DRM, BlowfishStripe, ClearKeyCENC, ClearKeyCTR, PlayReady, Widevine
-from unshackle.core.manifests.snapshot import restore
-from unshackle.core.titles import Episode, Movie, Song, Title_T
+from unshackle.core.drm import ClearKeyCENC, ClearKeyCTR, CustomDRM, PlayReady, Widevine
+from unshackle.core.manifests import HLS
+from unshackle.core.manifests.snapshot import restore, restore_playlists, shared_url
+from unshackle.core.remote_protocol import APIErrorCode, coded
+from unshackle.core.titles import Album, Episode, Movie, Music, Song, Title_T
 from unshackle.core.titles.availability import availability_metadata
-from unshackle.core.titles.music import MUSIC_DATA_KEYS, SONG_FIELDS, song_metadata
+from unshackle.core.titles.music import MUSIC_DATA_KEYS, MUSIC_FIELDS, SONG_FIELDS, song_metadata
 from unshackle.core.titles.title import rename
 from unshackle.core.tracks import Audio, Chapter, Chapters, Subtitle, Tracks, Video
 from unshackle.core.tracks.attachment import Attachment
@@ -47,6 +51,10 @@ client_log = logging.getLogger("remote_service")
 EPISODE_PLACEHOLDER_NAME = re.compile(r"Episode ?#?\d+", re.IGNORECASE)
 MANIFEST_DATA_KEYS = ("hls", "dash", "ism")
 ATTACHMENT_INLINE_LIMIT = 20 * 1024 * 1024
+PSSHLESS_DRM_TYPES = ("clearkeyctr",)
+# the client rebuilds no clearkey or clearkeycenc entry: it parses the manifest again
+KNOWN_DRM_TYPES = ("widevine", "playready", "clearkey", "clearkeycenc", *PSSHLESS_DRM_TYPES)
+EXPORT_SYSTEMS = ("Widevine", "PlayReady", "ClearKeyCENC")
 
 
 def enum_name(value: Any) -> str:
@@ -127,11 +135,8 @@ def serialize_title(title: Title_T, service: Any) -> dict[str, Any]:
                 title.air_date.isoformat() if isinstance(title.air_date, date_) else str(title.air_date)
             )
         result.update(episode_flags(title))
-    if is_song:
-        for field in SONG_FIELDS:
-            result[field] = getattr(title, field, None)
-        metadata = song_metadata(title)
-        result["music_data"] = {key: metadata[key] for key in MUSIC_DATA_KEYS if metadata.get(key) not in (None, "")}
+    if isinstance(title, Song):
+        result.update(song_fields(title))
     if isinstance(title, (Episode, Movie)) and getattr(title, "anime", None) is not None:
         result["anime"] = title.anime
     if isinstance(title, (Episode, Movie)) and getattr(title, "metadata_provider", None) is not None:
@@ -140,6 +145,33 @@ def serialize_title(title: Title_T, service: Any) -> dict[str, Any]:
     if availability is not None:
         result["availability"] = availability
     return stamp_service_flags(result, service)
+
+
+def serialize_music(titles: Any) -> dict[str, Any]:
+    """The REST form of the own facts of a music collection, without its songs; empty for any other listing.
+
+    A fact that the constructor refuses, set after it ran, stays off the wire: a peer would refuse the whole listing.
+    """
+    facts: dict[str, Any] = {}
+    if not isinstance(titles, Music):
+        return facts
+    for field in MUSIC_FIELDS:
+        value: Any = getattr(titles, field, None)
+        if value is None:
+            continue
+        with suppress(TypeError, ValueError):
+            Music(**{field: value})
+            facts[field] = value
+    return facts
+
+
+def song_fields(title: Song) -> dict[str, Any]:
+    """The Song fields and the music_data that both forms carry."""
+    metadata = song_metadata(title)
+    return {
+        **{field: getattr(title, field, None) for field in SONG_FIELDS},
+        "music_data": {key: metadata[key] for key in MUSIC_DATA_KEYS if metadata.get(key) not in (None, "")},
+    }
 
 
 def title_to_meta(title: Title_T) -> dict[str, Any]:
@@ -166,6 +198,8 @@ def title_to_meta(title: Title_T) -> dict[str, Any]:
         meta.update(episode_flags(title))
     elif isinstance(title, Movie):
         meta.update(type="movie", name=title.name, year=title.year)
+    elif isinstance(title, Song):
+        meta.update(type="song", name=title.name, year=title.year, **song_fields(title))
     else:
         meta.update(type="movie", name=str(title))
     if getattr(title, "anime", None) is not None:
@@ -221,8 +255,8 @@ def apply_title_fields(title: Title_T, info: dict[str, Any]) -> None:
 
     A service can change its title inside ``get_tracks`` (a corrected original language,
     a real episode name, an air date), so the client re-applies the server's view of the
-    title after every call that returns one. Season, number and part are set only by
-    ``build_title``, as dl can renumber them after the listing.
+    title after every call that returns one. Season, number, part and position are set only by
+    ``build_title``: dl can renumber the first three after the listing, and the position orders it.
     """
     if info.get("language"):
         title.language = Language.get(info["language"])
@@ -244,7 +278,7 @@ def apply_title_fields(title: Title_T, info: dict[str, Any]) -> None:
         title.name = info["name"]
 
     for key in ("anime", "daily", "sport", "metadata_provider", *(SONG_FIELDS if isinstance(title, Song) else ())):
-        if info.get(key) is not None:
+        if info.get(key) is not None and key != "position":
             setattr(title, key, info[key])
 
     extra = {k: info[k] for k in ("date", "cover_url") if info.get(k) is not None}
@@ -308,6 +342,7 @@ def build_title(info: dict[str, Any], service_tag: str, fallback_id: str) -> Tit
             artwork_url=info.get("artwork_url"),
             synced_lyrics=info.get("synced_lyrics"),
             lyrics_suffix=info.get("lyrics_suffix"),
+            position=info.get("position"),
         )
     else:
         raise click.ClickException(
@@ -317,8 +352,17 @@ def build_title(info: dict[str, Any], service_tag: str, fallback_id: str) -> Tit
     return title
 
 
+def build_music(songs: list[Title_T], info: Any) -> Album:
+    """Rebuild a music collection from its songs and serialize_music; a server without the facts sends none."""
+    if info is None:
+        return Album(songs)
+    if not isinstance(info, dict):
+        raise TypeError(f"Expected collection to be an object, not {type(info).__name__}")
+    return Album(songs, **{field: info[field] for field in MUSIC_FIELDS if field in info})
+
+
 def serialize_drm(drm_list: Any) -> list[dict[str, Any]] | None:
-    """Serialise DRM objects to JSON-serializable list."""
+    """Serialise DRM objects to a JSON-serializable list. A plugin DRM entry never holds its content keys."""
     if not drm_list:
         return None
 
@@ -327,12 +371,15 @@ def serialize_drm(drm_list: Any) -> list[dict[str, Any]] | None:
 
     result = []
     for drm in drm_list:
+        if isinstance(drm, CustomDRM):
+            result.append({"type": drm.plugin_id, **custom_fields(drm)})
+            continue
         drm_info = {}
         drm_class = drm.__class__.__name__
         drm_info["type"] = drm_class.lower()
-        if isinstance(drm, WHOLE_FILE_DRM) and drm.key is not None:
-            drm_info["key"] = drm.key.hex()
         if isinstance(drm, ClearKeyCTR):
+            if drm.key is not None:
+                drm_info["key"] = drm.key.hex()
             drm_info.update(iv=drm.iv.hex(), magic=drm.magic.hex(), skip=drm.skip)
 
         # pywidevine exposes dumps(); pyplayready's PSSH does not, so PlayReady falls back
@@ -356,7 +403,7 @@ def serialize_drm(drm_list: Any) -> list[dict[str, Any]] | None:
         if hasattr(drm, "kids") and drm.kids:
             drm_info["kids"] = [str(kid) for kid in drm.kids]
 
-        if hasattr(drm, "content_keys") and drm.content_keys:
+        if isinstance(drm, (Widevine, PlayReady, ClearKeyCENC)) and drm.content_keys:
             drm_info["content_keys"] = {str(k): v for k, v in drm.content_keys.items()}
 
         # Get license URL - essential for remote licensing
@@ -371,19 +418,29 @@ def serialize_drm(drm_list: Any) -> list[dict[str, Any]] | None:
 
 
 def reconstruct_drm(drm_list: list | None) -> list:
-    """Reconstruct DRM objects from the REST form."""
+    """Reconstruct DRM objects from the REST form. A type this client does not know stops the title."""
     if not drm_list:
         return []
     result: list[Any] = []
     for drm_info in drm_list:
         drm_type = drm_info.get("type", "")
+        if drm_type not in KNOWN_DRM_TYPES:
+            if plugins.get(drm_type) is None:
+                raise coded(
+                    click.ClickException(f"Unknown DRM type {drm_type!r} from the server"), APIErrorCode.DRM_ERROR
+                )
+            try:
+                result.append(custom_from_dict(drm_type, drm_info))
+            except (TypeError, ValueError) as e:
+                raise coded(
+                    click.ClickException(f"Bad {drm_type} DRM entry from the server: {e}"), APIErrorCode.DRM_ERROR
+                ) from None
+            continue
         pssh_str = drm_info.get("pssh")
-        if not pssh_str and drm_type not in ("blowfishstripe", "clearkeyctr"):
+        if not pssh_str and drm_type not in PSSHLESS_DRM_TYPES:
             continue
         try:
-            if drm_type == "blowfishstripe":
-                result.append(BlowfishStripe(drm_info["key"]))
-            elif drm_type == "clearkeyctr":
+            if drm_type == "clearkeyctr":
                 result.append(
                     ClearKeyCTR(
                         None, drm_info["iv"], drm_info["magic"], drm_info.get("skip", 0), key=drm_info.get("key")
@@ -409,11 +466,37 @@ def pssh_drm(system: str, pssh_b64: str, kids: list[str] | None) -> Widevine | P
     return Widevine(pssh=wv_pssh, kid=kids[0] if kids and not wv_pssh.key_ids else None)
 
 
-def drm_to_dict(drm: Widevine | PlayReady | ClearKeyCENC) -> dict[str, Any]:
-    """A DRM in the export form: its system, PSSH and KIDs.
+def custom_fields(drm: CustomDRM) -> dict[str, Any]:
+    """The fields of a plugin DRM that the wire and the export carry: never a content key, a callable or a path."""
+    fields: dict[str, Any] = {"kids": [kid.hex for kid in drm.kids], "label": drm.label}
+    if drm.display_id:
+        fields["display_id"] = drm.display_id
+    if data := drm.wire_data():
+        fields["data"] = data
+    return fields
 
-    The export keeps the content keys once at title level, not here.
+
+def custom_from_dict(plugin_id: str, data: dict[str, Any]) -> CustomDRM:
+    """A plugin DRM from its wire or export form; ``data`` keeps only the names the plugin lets a peer send."""
+    sent = data.get("data")
+    drm = CustomDRM(
+        plugin_id,
+        kids=data.get("kids") or [],
+        label=data.get("label"),
+        display_id=data.get("display_id"),
+        data=sent if isinstance(sent, dict) else None,
+    )
+    drm.data = drm.wire_data()
+    return drm
+
+
+def drm_to_dict(drm: Widevine | PlayReady | ClearKeyCENC | CustomDRM) -> dict[str, Any]:
+    """A DRM in the export form: its system, PSSH, KIDs and the FairPlay bridged mark.
+
+    The export keeps the content keys once at title level, not here. A plugin DRM entry holds what it holds on the wire.
     """
+    if isinstance(drm, CustomDRM):
+        return {"system": drm.plugin_id, **custom_fields(drm)}
     if isinstance(drm, ClearKeyCENC):
         data: dict[str, Any] = {
             "system": "ClearKeyCENC",
@@ -423,43 +506,49 @@ def drm_to_dict(drm: Widevine | PlayReady | ClearKeyCENC) -> dict[str, Any]:
             data["laurl"] = drm.laurl
         return data
     if isinstance(drm, Widevine):
-        return {
-            "system": "Widevine",
-            "pssh_b64": drm.pssh.dumps(),
-            "kids": [kid.hex for kid in drm.kids],
-        }
-    return {
-        "system": "PlayReady",
-        "pssh_b64": drm.pssh_b64,
-        "kids": [kid.hex for kid in drm.kids],
-    }
+        data = {"system": "Widevine", "pssh_b64": drm.pssh.dumps()}
+    else:
+        data = {"system": "PlayReady", "pssh_b64": drm.pssh_b64}
+    data["kids"] = [kid.hex for kid in drm.kids]
+    if drm.bridged:
+        data["bridged"] = True
+    return data
 
 
-def drm_from_dict(data: dict[str, Any]) -> Widevine | PlayReady | ClearKeyCENC:
-    """Reconstruct a Widevine/PlayReady/ClearKeyCENC DRM instance from its export form.
+def drm_from_dict(data: dict[str, Any]) -> Widevine | PlayReady | ClearKeyCENC | CustomDRM:
+    """Reconstruct a Widevine/PlayReady/ClearKeyCENC/plugin DRM instance from its export form.
 
-    Rebuilds the PSSH from the stored base64 (KIDs for ClearKey, which has no PSSH)
-    and re-injects any saved content keys so the resulting object can decrypt without
-    contacting a license server.
+    Rebuilds the PSSH from the stored base64 (KIDs for ClearKey and a plugin DRM, which have no PSSH, and for
+    a bridged stub, whose PlayReady PSSH names only its first KID) and re-injects any saved
+    content keys so the resulting object can decrypt without contacting a license server.
     """
-    system = data.get("system")
+    system = export_system(data.get("system"))
     pssh_b64 = data.get("pssh_b64")
     kids = data.get("kids") or []
     content_keys = data.get("content_keys") or {}
 
     if system == "ClearKeyCENC":
-        drm: Widevine | PlayReady | ClearKeyCENC = ClearKeyCENC(kids=kids, laurl=data.get("laurl"))
+        drm: Widevine | PlayReady | ClearKeyCENC | CustomDRM = ClearKeyCENC(kids=kids, laurl=data.get("laurl"))
+    elif system not in EXPORT_SYSTEMS:
+        drm = custom_from_dict(system, data)
+    elif data.get("bridged"):
+        drm = HLS.bridge_stub(system.lower(), [UUID(hex=kid) for kid in kids])
     elif not pssh_b64:
         raise ValueError("Cannot reconstruct DRM without a stored PSSH.")
-    elif system in ("PlayReady", "Widevine"):
-        drm = pssh_drm(system.lower(), pssh_b64, kids)
     else:
-        raise ValueError(f"Unsupported DRM system for reconstruction: {system!r}")
+        drm = pssh_drm(system.lower(), pssh_b64, kids)
 
     for kid_hex, key in content_keys.items():
         drm.content_keys[UUID(hex=kid_hex)] = key
 
     return drm
+
+
+def export_system(system: Any) -> str:
+    """The system of an export-form DRM entry: a built-in one or a plugin id; any other stops the track."""
+    if system not in EXPORT_SYSTEMS and plugins.get(system) is None:
+        raise coded(click.ClickException(f"Unknown DRM system {system!r} in the export"), APIErrorCode.DRM_ERROR)
+    return str(system)
 
 
 def serialize_track_data(track: Any) -> dict[str, Any] | None:
@@ -495,7 +584,7 @@ def apply_service_track_data(tracks: Tracks, data: dict[str, Any]) -> None:
             track = by_id.get(str(entry.get("id")))
             extra = entry.get("data")
             if track is not None and isinstance(extra, dict):
-                track.data.update(extra)
+                track.data.update({k: v for k, v in extra.items() if k not in MANIFEST_DATA_KEYS})
 
 
 def cookie_values(cookies: list[dict[str, Any]]) -> dict[str, str]:
@@ -556,6 +645,7 @@ def apply_tracks_reply(reply: dict[str, Any], title: Title_T, session: requests.
         if k.lower() not in ("host", "content-length", "content-type"):
             session.headers[k] = v
     apply_session_cookies(session, reply)
+    restore_playlists(tracks, reply)
     restore(tracks, reply)
     apply_service_track_data(tracks, reply)
     return tracks
@@ -617,12 +707,12 @@ def original_audio_ids(tracks: list[Audio], title: Title_T) -> set:
 def url_fields(track: Any) -> dict[str, Any]:
     """The URL of a track for the track list, or ``resolve_url`` for a track that resolves its URL on use.
 
-    Such a track keeps its lookup until a client asks the segments route for its URL.
+    Such a track keeps its lookup until a client asks the segments route for its URL. A file: URL is not sent.
     """
     url = getattr(track, "url", None)
     if not url and getattr(track, "resolve_url", None):
         return {"resolve_url": True}
-    return {"url": str(url)} if url else {}
+    return {"url": shared} if (shared := shared_url(url)) else {}
 
 
 def served_url(track: Any) -> str | None:
@@ -633,8 +723,7 @@ def served_url(track: Any) -> str | None:
         except Exception as e:
             server_log.warning(f"Could not resolve the URL of track {track.id}: {e}")
             return None
-    url = getattr(track, "url", None)
-    return str(url) if url else None
+    return shared_url(getattr(track, "url", None))
 
 
 def serialize_video_track(track: Video, include_url: bool = False) -> dict[str, Any]:
@@ -660,6 +749,7 @@ def serialize_video_track(track: Video, include_url: bool = False) -> dict[str, 
         "dv_compatible_bitstream": bool(getattr(track, "dv_compatible_bitstream", False)),
         "hdr10plus": bool(getattr(track, "hdr10plus", False)),
         "hdr10_base": bool(getattr(track, "hdr10_base", False)),
+        "hlg_base": bool(getattr(track, "hlg_base", False)),
         "stereo": bool(getattr(track, "stereo", False)),
     }
     result.update(serialize_track_common(track))
@@ -688,6 +778,8 @@ def serialize_audio_track(track: Audio, include_url: bool = False, is_original: 
         "atmos": track.atmos if hasattr(track, "atmos") else False,
         "joc": getattr(track, "joc", 0),
         "descriptive": track.descriptive if hasattr(track, "descriptive") else False,
+        "bit_depth": track.bit_depth,
+        "sample_rate": track.sample_rate,
     }
     result.update(serialize_track_common(track))
     if include_url:
@@ -776,21 +868,23 @@ def deserialize_video(data: dict[str, Any]) -> Video:
         dv_compatible_bitstream=bool(data.get("dv_compatible_bitstream", False)),
         hdr10plus=bool(data.get("hdr10plus", False)),
         hdr10_base=bool(data.get("hdr10_base", False)),
+        hlg_base=bool(data.get("hlg_base", False)),
         stereo=bool(data.get("stereo", False)),
     )
 
 
 def deserialize_audio(data: dict[str, Any]) -> Audio:
     """An audio track from its REST form."""
-    joc = data.get("joc")
     return Audio(
         **rest_track_kwargs(data),
         codec=enum_get(Audio.Codec, data.get("codec")),
         bitrate=deserialize_bitrate(data),
         channels=data.get("channels"),
-        joc=joc,
-        extra={"atmos": True} if joc is None and data.get("atmos") else None,
+        joc=data.get("joc"),
+        extra={"atmos": True} if data.get("atmos") else None,
         descriptive=data.get("descriptive", False),
+        bit_depth=data.get("bit_depth"),
+        sample_rate=data.get("sample_rate"),
     )
 
 
@@ -865,6 +959,7 @@ def track_to_dict(track: Track) -> dict[str, Any]:
                 "dv_compatible_bitstream": track.dv_compatible_bitstream,
                 "hdr10plus": track.hdr10plus,
                 "hdr10_base": track.hdr10_base,
+                "hlg_base": track.hlg_base,
                 "stereo": track.stereo,
             }
         )
@@ -875,7 +970,10 @@ def track_to_dict(track: Track) -> dict[str, Any]:
                 "bitrate": track.bitrate,
                 "channels": track.channels,
                 "joc": track.joc,
+                "atmos": track.atmos,
                 "descriptive": track.descriptive,
+                "bit_depth": track.bit_depth,
+                "sample_rate": track.sample_rate,
             }
         )
     elif isinstance(track, Subtitle):
@@ -888,6 +986,20 @@ def track_to_dict(track: Track) -> dict[str, Any]:
             }
         )
     return data
+
+
+def apply_track_dict(track: Video | Audio | Subtitle, data: dict[str, Any]) -> None:
+    """Set on ``track`` the values its export form records, except its id, url and descriptor.
+
+    A field that an older export does not write keeps the value of ``track``. A subtitle also keeps its codec:
+    the export records a subtitle after its download, which converts it to another codec.
+    """
+    exported = track_from_dict({**data, "url": track.url})
+    kept = {"type", "id", "url", "descriptor", "atmos", *(["codec"] if isinstance(track, Subtitle) else [])}
+    for key in track_to_dict(exported).keys() & (data.keys() - kept):
+        setattr(track, key, getattr(exported, key))
+    if isinstance(exported, Audio) and exported.atmos:
+        track.extra["atmos"] = True
 
 
 def track_from_dict(data: dict[str, Any]) -> Video | Audio | Subtitle:
@@ -913,6 +1025,7 @@ def track_from_dict(data: dict[str, Any]) -> Video | Audio | Subtitle:
             dv_compatible_bitstream=data.get("dv_compatible_bitstream", False),
             hdr10plus=data.get("hdr10plus", False),
             hdr10_base=data.get("hdr10_base", False),
+            hlg_base=data.get("hlg_base", False),
             stereo=data.get("stereo", False),
         )
     if kind is Audio:
@@ -922,7 +1035,10 @@ def track_from_dict(data: dict[str, Any]) -> Video | Audio | Subtitle:
             bitrate=data.get("bitrate"),
             channels=data.get("channels"),
             joc=data.get("joc"),
+            extra={"atmos": True} if data.get("atmos") else None,
             descriptive=data.get("descriptive", False),
+            bit_depth=data.get("bit_depth"),
+            sample_rate=data.get("sample_rate"),
         )
     return Subtitle(
         **export_track_kwargs(data),

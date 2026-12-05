@@ -18,6 +18,7 @@ from rich.rule import Rule
 from unshackle.core.cacher import Cacher
 from unshackle.core.config import config
 from unshackle.core.console import console, prompt_user, show_notice, show_qr
+from unshackle.core.constants import DownloadCancelled
 from unshackle.core.credential import Credential
 from unshackle.core.launch import launch_keys
 from unshackle.core.proxies.resolve import pick_proxy
@@ -38,7 +39,7 @@ from unshackle.core.title_cacher import TitleCacher
 from unshackle.core.title_source import TitleSource
 from unshackle.core.titles import Title_T, Titles_T, remap_titles
 from unshackle.core.tracks import Chapters, Tracks
-from unshackle.core.tracks.video import Video
+from unshackle.core.tracks.video import HYBRID_BASE_RANGES, Video
 from unshackle.core.utils import run_proxy
 from unshackle.core.utils.ip_info import get_ip_info, verify_proxy_exit
 
@@ -117,6 +118,9 @@ class TrackRequest:
     Attributes:
         codecs: Requested codecs from CLI. Empty list means no filter (accept any).
         ranges: Requested ranges from CLI. Defaults to [SDR].
+        best_available: `--best-available`: take the best variant when a requested one is missing.
+        generate_dv: `--generate-dv`: make Dolby Vision when a title has no DV track, or for an HDR10 or HDR10P
+            base alone.
     """
 
     codecs: list[Video.Codec] = field(default_factory=list)
@@ -135,26 +139,51 @@ class Service(TitleSource):
     implementation when a Service does not define them. The main flow operates the HTTP session and
     authentication methods first, then titles, then tracks and chapters. The license callbacks operate later
     still, during track download.
+
+    Attributes:
+        ALIASES: Other tags of the service, matched without case.
+        GEOFENCE: Region codes the service needs; empty means any region. With no `--proxy` and this machine
+            outside them, the service fetches a proxy to the first one that `GEOBLOCK` allows.
+        GEOBLOCK: Region codes where the service refuses to work; it works in every other region.
+        ANONYMOUS_SEARCH: `search()` needs no login, so a search skips the cookies and `authenticate()`.
+        VAULT_TAG: The key vault namespace, when it is not the tag of the service, such as to share one vault.
+        AUTH_METHODS: The accepted logins (`"cookies"`, `"credentials"`); when None, the REST `/services`
+            endpoint reads them from `authenticate()`.
+        CLIENT_CONFIG: Config keys of a device identity that a remote client gives when its own device licenses;
+            the server does not give its own values of these keys to that remote session.
+        SERVER_DEVICE_OPTIONS: Service options that make the service call `cdm.lend_server_device()`. With one
+            set, a remote session keeps the server CDM and the first device of the server's `cdm` entry.
+        IDENTITY_CACHE: Cache key prefixes of state built from the device identity, never login state. When the
+            server's device licenses, a remote session keeps them on the server, per API key.
+        NO_SUBTITLES: The service has no subtitles; dl drops its subtitle tracks and skips the caption extraction.
+            `get_tracks()` can set it for one title.
+        ANIME: The catalogue is anime, so metadata lookups try AniList before the configured order.
+            `Title.anime` overrides it.
+        METADATA_PROVIDER: The metadata provider that lookups try first, such as `"tmdb"`. It never adds a
+            provider that `metadata_providers` leaves out. `Title.metadata_provider` overrides it.
+        DAILY: The catalogue is date-based, so dl names episodes by air date. `Title.daily` overrides it.
+        config (dict): The `config.yaml` of the service with the `services.<TAG>` block of `unshackle.yaml`
+            merged over it.
+        log (logging.Logger): A logger named after the service class.
+        session (requests.Session): The HTTP session from `get_session()`, with the proxy of the run.
+            Send every request through it.
+        cache (Cacher): A key/value `Cacher` for the service, such as for login tokens.
+        title_cache: The `TitleCacher` that `get_titles_cached` uses, per region and account.
+        cache_dir (Path): `config.directories.cache / <class name>`.
+        ctx (click.Context): The Click context of the run.
+        credential: The `Credential` that `authenticate()` gets, else None.
+        current_region (str | None): The two-letter region of the proxy exit or of this machine, else None.
+        track_request (TrackRequest): The `TrackRequest` from the CLI. A service can change it in its `__init__`.
     """
 
-    ALIASES: tuple[str, ...] = ()  # alternative tags for the service, matched without case.
-    GEOFENCE: tuple[str, ...] = ()  # list of ip regions required to use the service. empty list == no specific region.
-    GEOBLOCK: tuple[str, ...] = ()  # ip regions where the service refuses to work; everything else is allowed.
-    ANONYMOUS_SEARCH: bool = False  # search() needs no login; a search then skips cookies and authenticate().
-    # vault namespace override; when set, key vault read/write uses this tag instead of the service's own.
+    ALIASES: tuple[str, ...] = ()
+    GEOFENCE: tuple[str, ...] = ()
+    GEOBLOCK: tuple[str, ...] = ()
+    ANONYMOUS_SEARCH: bool = False
     VAULT_TAG: str | None = None
-    # Auth methods the service accepts ("cookies"/"credentials"); when None the REST /services
-    # endpoint infers them from authenticate().
     AUTH_METHODS: tuple[str, ...] | None = None
-    # Config keys a remote client may supply for a session its own device licenses (a device identity
-    # such as an ESN); the server's own values for these keys are withheld from that session.
     CLIENT_CONFIG: tuple[str, ...] = ()
-    # Every service option that makes the service call ``cdm.lend_server_device()``. A remote session with
-    # one of them set keeps the server CDM even when the remote client picked its own device, and the server
-    # loads the first-listed device of its cdm entry, whatever system the client's device is.
     SERVER_DEVICE_OPTIONS: tuple[str, ...] = ()
-    # Cache key prefixes that hold state built from the device identity (a device ID, device session keys), never
-    # login state. A remote session on the server's device keeps them on the server, per API key.
     IDENTITY_CACHE: tuple[str, ...] = ()
 
     def __init__(self, ctx: click.Context) -> None:
@@ -171,11 +200,10 @@ class Service(TitleSource):
         self.cache_dir = config.directories.cache / self.__class__.__name__
 
         self.ctx = ctx
-        self.credential: Credential | None = None  # Will be set in authenticate()
-        self.current_region = None  # Will be set based on proxy/geolocation
+        self.credential: Credential | None = None
+        self.current_region = None
         self._input_bridge: InputBridge | None = None
 
-        # Set track request from CLI params - services can read/override in their __init__
         vcodec = ctx.parent.params.get("vcodec") if ctx.parent else None
         range_ = ctx.parent.params.get("range_") if ctx.parent else None
         best_available = ctx.parent.params.get("best_available", False) if ctx.parent else False
@@ -235,15 +263,19 @@ class Service(TitleSource):
                 # plaintext-http forward-proxy requests with HTTP 407.
                 # Verify the proxy IP every time, because a proxy can change its exit node. A dead
                 # proxy fails here, not after every service request has used up its retries.
-                exit_region = verify_proxy_exit(self.session).get("country")
-                self.current_region = exit_region
-                # Only GEOBLOCK applies here: an explicit --proxy outside GEOFENCE stays the user's call.
-                if exit_region and any(x.lower() == exit_region.lower() for x in self.GEOBLOCK):
+                self.current_region = verify_proxy_exit(self.session).get("country")
+                region = (self.current_region or "").upper()
+                blocked = [x.upper() for x in self.GEOBLOCK or ()]
+                if region and region in blocked:
                     raise coded(
-                        click.ClickException(
-                            f"Service is not available in {whose} proxy's region ({exit_region.upper()})"
-                        ),
+                        click.ClickException(f"Service is not available in {whose} proxy's region ({region})"),
                         APIErrorCode.GEOFENCE,
+                    )
+                # Warn only: the proxy is the user's call. Not is_region_allowed: self.GEOFENCE can be set per instance.
+                fence = [x.upper() for x in self.GEOFENCE or () if x.upper() not in blocked]
+                if region and fence and region not in fence:
+                    self.log.warning(
+                        f"Proxy exit region {region} is outside the regions of the service ({', '.join(fence)})"
                     )
             else:
                 # No proxy, use cached IP info for title caching (non-critical)
@@ -316,15 +348,30 @@ class Service(TitleSource):
 
         for range_val in ranges:
             if range_val == Video.Range.HYBRID:
-                # HYBRID: fetch HDR10 first, then DV
+                # HYBRID: fetch HDR10 first (VIVID when there is none), then DV
                 for codec_val in codecs:
+                    hdr_error: ValueError | SystemExit | None = None
                     try:
                         hdr_tracks = fetch_fn(title, codec=codec_val, range_=Video.Range.HDR10)
                     except (ValueError, SystemExit) as e:
+                        hdr_error, hdr_tracks = e, Tracks()
+                    if not any(v.range in HYBRID_BASE_RANGES for v in hdr_tracks.videos):
+                        try:
+                            vivid_tracks = fetch_fn(title, codec=codec_val, range_=Video.Range.VIVID)
+                        except DownloadCancelled:
+                            raise
+                        except (Exception, SystemExit) as e:
+                            self.log.debug(f"No HDR Vivid manifest for HYBRID: {e!r}")
+                            vivid_tracks = Tracks()
+                        if any(v.range == Video.Range.VIVID for v in vivid_tracks.videos):
+                            if not hdr_error:
+                                merge(hdr_tracks)
+                            hdr_error, hdr_tracks = None, vivid_tracks
+                    if hdr_error:
                         if self.track_request.best_available:
-                            self.log.warning(f" - HDR10 not available for HYBRID, skipping ({e})")
+                            self.log.warning(f" - HDR10 not available for HYBRID, skipping ({hdr_error})")
                             continue
-                        raise
+                        raise hdr_error
                     merge(hdr_tracks)
 
                     try:
@@ -437,7 +484,7 @@ class Service(TitleSource):
         """Request interactive input from the user.
 
         Locally, prompts through the shared rich console so the prompt renders alongside
-        Live progress. A remote-dl session relays it through its :class:`InputBridge`, and a
+        Live progress. A remote session relays it through its :class:`InputBridge`, and a
         REST download job relays it through ``prompt_user`` to the job's ``input_prompt``.
         *qr* is the text of a QR code for the user to scan; the terminal that asks the user draws it.
         """

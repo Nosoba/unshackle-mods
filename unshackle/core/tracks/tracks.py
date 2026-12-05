@@ -34,7 +34,7 @@ from unshackle.core.tracks.track import (
     has_mp4_only_audio_entry,
     prepare_for_mp4box,
 )
-from unshackle.core.tracks.video import Video
+from unshackle.core.tracks.video import HDR10_RANGES, HYBRID_BASE_RANGES, Video, same_frame_rate
 from unshackle.core.utilities import (
     FPS,
     is_close_match,
@@ -463,8 +463,11 @@ class Tracks:
                 track.codec,
                 track.channels,
                 track.joc,
+                track.atmos,
                 track.descriptive,
                 track.bitrate,
+                track.bit_depth,
+                track.sample_rate,
                 track.name,
             )
         return type(track), str(track.language), track.codec, track.forced, track.sdh, track.cc, track.name
@@ -621,6 +624,12 @@ class Tracks:
     def select_subtitles(self, x: Callable[[Subtitle], bool]) -> None:
         self.subtitles = list(filter(x, self.subtitles))
 
+    def drop(self, ids: set[str]) -> None:
+        """Remove the video, audio and subtitle tracks whose id is in ``ids``."""
+        self.select_video(lambda t: str(t.id) not in ids)
+        self.select_audio(lambda t: str(t.id) not in ids)
+        self.select_subtitles(lambda t: str(t.id) not in ids)
+
     def filter(self, predicate: Callable[[AnyTrack], bool]) -> Tracks:
         """Return a new Tracks with tracks filtered by predicate, preserving metadata."""
         new_tracks = Tracks(manifest_url=self.manifest_url)
@@ -652,13 +661,28 @@ class Tracks:
     ) -> tuple[list[Video], list[Video]]:
         """Split videos into hybrid-ingredient candidates and the standalone-deliverable pool.
 
-        HDR10/HDR10+/DV tracks are hybrid ingredients. They only enter the standalone
+        HDR10/HDR10+/VIVID/DV tracks are hybrid ingredients. They only enter the standalone
         pool when the user explicitly requested their range alongside HYBRID, so for
         example `-r HYBRID` muxes only the hybrid while `-r HYBRID,HDR10P` also delivers
         HDR10+. A 3D track is never an ingredient: dovi_tool does not handle a second view.
+        A VIVID track to build on must be HEVC, PQ and of the frame rate of a DV track, with no HEVC
+        HDR10 or HDR10+ track in the title: those always have the PQ base that the hybrid needs. Call it
+        before a filter by height, or a VIVID track that another height rules out counts as a base.
         """
-        ingredient_ranges = (Video.Range.HDR10, Video.Range.HDR10P, Video.Range.DV)
+        ingredient_ranges = (*HYBRID_BASE_RANGES, Video.Range.DV)
         hybrid_candidates = [v for v in videos if v.range in ingredient_ranges and not v.stereo]
+        hevc = (Video.Codec.HEVC, None)
+        dv_rates = [v.fps for v in hybrid_candidates if v.range == Video.Range.DV] or [None]
+        has_pq_base = any(v.range in HDR10_RANGES and v.codec in hevc for v in hybrid_candidates)
+
+        def usable(v: Video) -> bool:
+            if v.range != Video.Range.VIVID or v.finished_hybrid:
+                return True
+            if has_pq_base or v.hlg_base or v.codec not in hevc:
+                return False
+            return any(same_frame_rate(v.fps, rate) for rate in dv_rates)
+
+        hybrid_candidates = [v for v in hybrid_candidates if usable(v)]
         non_hybrid = [v for v in videos if v.range not in ingredient_ranges or v.range in non_hybrid_ranges]
         return hybrid_candidates, non_hybrid
 
@@ -680,7 +704,7 @@ class Tracks:
     ) -> Callable[[Video], bool]:
         """A filter for the hybrid ingredients of each resolution. It sets ``native_hybrid`` on every track.
 
-        A track that already carries DV and an HDR10 or HDR10+ base (DV+HDR10P, HDR10+DV, HDR10P+DV) is a finished
+        A track that already carries DV and a PQ base (DV+HDR10P, HDR10+DV, HDR10P+DV, VIVID+DV) is a finished
         hybrid, so its resolution takes that track and no base. One that carries HDR10+ comes first. The other
         resolutions get a base only when a DV track can give it an RPU, or with ``generate_dv``. Each pick follows
         ``pick_video``, and the DV track is the lowest one, the best of that height.
@@ -701,9 +725,8 @@ class Tracks:
 
         # Prefer HDR10+ over HDR10 as the base layer (preserves dynamic metadata).
         # Only an HEVC base qualifies, because dovi_tool injects the RPU into an HEVC stream.
-        base_ranges = (Video.Range.HDR10P, Video.Range.HDR10)
         base_tracks = []
-        for range_type in base_ranges:
+        for range_type in HYBRID_BASE_RANGES:
             base_tracks = [
                 v
                 for v in tracks
@@ -897,11 +920,14 @@ class Tracks:
             delay = round((track.sample_start - sample_base) * 1000) if config.sample else 0
             moov = read_top_level_box(source, b"moov")
             flags = "" if moov else ":tkhd=enable,movie,preview:ID=-1"
-            cl.extend(["-add", f"{source}:lang={track.mux_language}{flags}" + (f":delay={delay}" if delay else "")])
+            only = f"#{'video' if isinstance(track, Video) else 'audio'}" if track.data.get("own_stream_only") else ""
+            cl.extend(
+                ["-add", f"{source}{only}:lang={track.mux_language}{flags}" + (f":delay={delay}" if delay else "")]
+            )
             name = "" if isinstance(track, Video) else (track.get_track_name() or "")
             if name:
                 names.extend(["-name", f"{track_id + 1}={name}"])
-            track_id += mp4_track_count(moov)
+            track_id += 1 if only else mp4_track_count(moov)
 
         if not track_id:
             raise ValueError("No tracks provided, at least one track must be provided.")
@@ -1192,7 +1218,9 @@ class Tracks:
                 )
 
             a = ids.get("audio")
-            if vt.data.get("audio_language") and a is not None:
+            if vt.data.get("own_stream_only"):
+                video_args.append("--no-audio")
+            elif vt.data.get("audio_language") and a is not None:
                 video_args.extend(
                     [
                         "--language",
@@ -1215,21 +1243,24 @@ class Tracks:
                 audio_default = i == preferred_audio_idx
             else:
                 audio_default = at.is_original_lang
+            own_only = bool(at.data.get("own_stream_only"))
+            a = file_track_ids(at.path).get("audio", 0) if own_only else 0
             cl.extend(
                 [
                     "--track-name",
-                    f"0:{at.get_track_name() or ''}",
+                    f"{a}:{at.get_track_name() or ''}",
                     "--language",
-                    f"0:{at.mux_language}",
+                    f"{a}:{at.mux_language}",
                     "--default-track",
-                    f"0:{audio_default}",
+                    f"{a}:{audio_default}",
                     "--visual-impaired-flag",
-                    f"0:{at.descriptive}",
+                    f"{a}:{at.descriptive}",
                     "--original-flag",
-                    f"0:{at.is_original_lang and original_flag}",
+                    f"{a}:{at.is_original_lang and original_flag}",
                     "--compression",
-                    "0:none",
+                    f"{a}:none",
                     *sample_sync(at.sample_start),
+                    *(["--no-video"] if own_only else []),
                     "(",
                     str(at.path),
                     ")",

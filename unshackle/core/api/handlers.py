@@ -4,7 +4,6 @@ import functools
 import json
 import logging
 import re
-import socket
 import threading
 import time
 import uuid
@@ -18,13 +17,12 @@ from functools import partial
 from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import Any, Final, Literal, NamedTuple, Optional
-from urllib.parse import urlsplit
 
 import click
 from aiohttp import web
 
-from unshackle.core import login
-from unshackle.core.api import licence_cap, server_keys
+from unshackle.core import login, plugins
+from unshackle.core.api import api_proxy, licence_cap, server_keys
 from unshackle.core.api.compression import InflateLimitError, safe_inflate
 from unshackle.core.api.errors import APIError, categorize_exception, handle_api_exception
 from unshackle.core.api.input_bridge import InputBridge, NoUserBridge, StatelessInputBridge
@@ -40,24 +38,32 @@ from unshackle.core.api.sanitize import (
 )
 from unshackle.core.api.session_channel import status_message
 from unshackle.core.api.session_log import SessionLogBuffer, SessionLogMirror, capture_service_logs
-from unshackle.core.api.session_store import SessionEntry, SessionStore
+from unshackle.core.api.session_store import (
+    LOGIN_WAIT,
+    PendingCreate,
+    SessionEntry,
+    SessionStore,
+    holds,
+    session_not_found,
+)
 from unshackle.core.binaries import binary_version
 from unshackle.core.cacher import Cacher
 from unshackle.core.cdm.choice import choose_cdm, drm_system
-from unshackle.core.cdm.detect import cdm_type_stub
-from unshackle.core.cdm.loader import device_system
+from unshackle.core.cdm.detect import cdm_system, cdm_type_stub
+from unshackle.core.cdm.loader import default_device, device_system
 from unshackle.core.config import config
 from unshackle.core.dl_options import DEFAULT_DOWNLOAD_PARAMS
-from unshackle.core.drm import cbcs, real_kids, whole_file_cipher
+from unshackle.core.drm import cbcs, custom_drm, device_licensed, real_kids, whole_file_cipher
 from unshackle.core.drm.discovery import ensure_track_drm
 from unshackle.core.launch import LaunchKeys, served_context
 from unshackle.core.manifests.snapshot import capture
-from unshackle.core.proxies.resolve import REGION_QUERY, initialize_proxy_providers, is_loopback, resolve_proxy
 from unshackle.core.remote_protocol import (
+    DEVICE_FACT_TYPES,
     HEALTH_ROUTE,
     APIErrorCode,
     AuthStatus,
     BadKeyReport,
+    ClientPlugin,
     LicenseReply,
     LicenseRequest,
     LicensingMode,
@@ -75,22 +81,23 @@ from unshackle.core.remote_protocol import (
     TrackKeys,
     TracksReply,
     TracksRequest,
+    is_preference,
 )
 from unshackle.core.run_plan import SESSION_DL_KEYS, PlanError, served_plan
 from unshackle.core.services import Services
-from unshackle.core.session import RnetSession, utf8_text
+from unshackle.core.session import RnetSession
+from unshackle.core.title_source import service_licence
 from unshackle.core.titles import Episode, Song
+from unshackle.core.tracks import Tracks
 from unshackle.core.tunnel import (
     HEARTBEAT,
     MAX_MESSAGE,
     MAX_TUNNELS,
     TUNNELS,
     Tunnel,
-    is_ip_literal,
-    is_public_ip,
     tunnel_proxy,
 )
-from unshackle.core.utilities import declared_kwargs
+from unshackle.core.utilities import call_licence, declared_kwargs
 from unshackle.core.utils.click_types import SEASON_RANGE, ContextData
 from unshackle.core.utils.hdr10plus import probed_tracks
 from unshackle.core.utils.redact import REDACTED, URL_USERINFO_RE, redact_all, redact_secrets, redact_text
@@ -98,6 +105,7 @@ from unshackle.core.utils.service_params import FLAT_DL_KEYS, cast_service_optio
 from unshackle.core.wire import (
     cookie_values,
     serialize_drm,
+    serialize_music,
     serialize_title,
     serialize_track_data,
     serialize_tracks,
@@ -135,7 +143,8 @@ def load_full_cdm(service: str, profile: str | None, cdm_type: str | None = None
     for list_titles / list_tracks / search. :func:`choose_cdm` picks the device as for
     ``dl.get_cdm``, without the quality tiers (no track context yet). It falls back to the stub
     if the configuration has no device, or if loading fails. ``app_config`` is an API key's
-    view from :meth:`KeyPolicy.cdm_config`; None reads the server's own ``cdm``.
+    view from :meth:`KeyPolicy.cdm_config`; None reads the server's own ``cdm``. A DRM plugin ``cdm_type`` whose
+    system the config names no device of gets the plugin's default device.
     """
     from unshackle.core.cdm import load_cdm
 
@@ -143,12 +152,15 @@ def load_full_cdm(service: str, profile: str | None, cdm_type: str | None = None
     if not isinstance(cdm_type, str):
         cdm_type = None
     cdm_name = choose_cdm(app_config.cdm, service, profile, cdm_type).name
+    wanted = drm_system(cdm_type)
+    found = device_system(cdm_name, app_config) if cdm_name else None
+    if (not cdm_name or found not in (None, wanted)) and (default := default_device(wanted)):
+        cdm_name, found = default, None
 
     if not cdm_name:
         return resolve_server_cdm(service, profile, cdm_type, app_config)
 
-    wanted = drm_system(cdm_type)
-    if wanted and device_system(cdm_name, app_config) not in (None, wanted):
+    if wanted and found not in (None, wanted):
         return cdm_type_stub(wanted)
 
     try:
@@ -407,7 +419,10 @@ class RequestCache:
 
 
 def remote_list(name: Any) -> list[dict]:
-    """The services of a configured ``remote_services`` server; an APIError for an unknown or unreachable one."""
+    """The services of a configured ``remote_services`` server; an APIError for an unknown or unreachable one.
+
+    A server that rejects this server's API key is a 424 AUTH_FAILED, not a 401: the caller's own key is valid.
+    """
     from unshackle.core.api.stats import stats
     from unshackle.core.remote_service import remote_service_list
 
@@ -415,7 +430,10 @@ def remote_list(name: Any) -> list[dict]:
         raise APIError(APIErrorCode.INVALID_PARAMETERS, "A remote-only server does not relay to other servers")
     if not isinstance(name, str) or name not in (config.remote_services or {}):
         raise APIError(APIErrorCode.INVALID_PARAMETERS, f"Unknown remote server: {sanitize_log(str(name))}")
-    services = remote_service_list(name)
+    try:
+        services = remote_service_list(name)
+    except click.ClickException as e:
+        raise APIError(getattr(e, "error_code", APIErrorCode.AUTH_FAILED), e.message, http_status=424) from None
     if services is None:
         raise APIError(APIErrorCode.SERVICE_UNAVAILABLE, f"Remote server '{name}' is unreachable")
     return services
@@ -441,18 +459,6 @@ def remote_server(data: dict[str, Any], request: web.Request | None = None) -> t
     return name, info
 
 
-def geofence_proxy(data: dict[str, Any], info: dict, request: web.Request | None = None) -> dict[str, Any]:
-    """``{"proxy": region}`` for a geofenced remote service the request sends no proxy for; else {}.
-
-    The remote counterpart of a local service's geofence auto-proxy, under the same ``server_proxy`` gate.
-    """
-    if data.get("proxy") or data.get("no_proxy") or not request_policy(request).allows("server_proxy"):
-        return {}
-    blocked = {str(r).lower() for r in info.get("geoblock") or []}
-    fence = [str(r).lower() for r in info.get("geofence") or [] if r and str(r).lower() not in blocked]
-    return {"proxy": fence[0]} if fence else {}
-
-
 async def relay_target(
     data: dict[str, Any], request: web.Request | None = None
 ) -> tuple[str | None, dict | None, dict[str, Any]]:
@@ -464,7 +470,8 @@ async def relay_target(
     if relay is None:
         return None, None, data
     server, info = relay
-    return server, info, {**data, "service": info["tag"], **geofence_proxy(data, info, request)}
+    fence = api_proxy.geofence_proxy(proxy_grant(request), data, info)
+    return server, info, {**data, "service": info["tag"], **fence}
 
 
 def relay_label(data: dict[str, Any]) -> str:
@@ -498,21 +505,49 @@ def relay_service(
     return make_remote_service(ctx, server, data["service"], title_id, data, apply_overrides=False)
 
 
+@dataclass
+class RelayStop:
+    """The stop of one app: whether it has started, and the threads that end its remote sessions."""
+
+    started: bool = False
+    ends: list[threading.Thread] = field(default_factory=list)
+
+    def end(self, *services: Any) -> None:
+        """Start the ends, each on a daemon thread, because the logins can fill the default executor."""
+        for service in services:
+            self.ends.append(threading.Thread(target=close_remote_services, args=([service],), daemon=True))
+            self.ends[-1].start()
+
+
+def refuse_stopped_relay(request: web.Request | None) -> None:
+    """Raise SERVER_DRAINING for a remote login once the server of *request* stops."""
+    if request is not None and request.app["relay_stop"].started:
+        raise APIError(
+            APIErrorCode.SERVER_DRAINING, "This server is stopping and opens no remote session", retryable=True
+        )
+
+
 def setup_remote_service(
     data: dict[str, Any], server: str, profile: str | None, title_id: str, request: web.Request | None = None
 ) -> Any:
     """Open and authenticate a remote session and fetch its titles; the caller must close() it."""
     from unshackle.core.remote_service import RemoteError
 
+    refuse_stopped_relay(request)
     service_instance = relay_service(data, server, profile, title_id, request)
     login = RemoteLogin(caller_key(request), server, data["service"], title_id, service_instance)
     service_instance._input_bridge = login.bridge
     _remote_logins[login.id] = login
     try:
+        refuse_stopped_relay(request)
         service_instance.authenticate()
+        login.done = True
         service_instance.get_titles()
     except BaseException as exc:
+        cut = login.bridge.cut or service_instance.lifetime.ended
         service_instance.close()
+        if cut:
+            refuse_stopped_relay(request)
         if isinstance(exc, RemoteError):
             raise relay_error(exc, data["service"]) from None
         raise
@@ -537,6 +572,7 @@ class RemoteLogin:
     instance: Any
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     bridge: InputBridge = field(default_factory=InputBridge)
+    done: bool = False
 
 
 _remote_logins: dict[str, RemoteLogin] = {}
@@ -664,6 +700,47 @@ def reset_remote_pool() -> None:
         threading.Thread(target=close_remote_services, args=(idle,), name="remote-pool-reset", daemon=True).start()
 
 
+async def end_remote_pool(app: web.Application, last: bool = False) -> None:
+    """Start the end of each remote login and of each idle pooled remote session, at server shutdown.
+
+    A login that is done belongs to a request in flight, which finishes unless this is the ``last`` call, or unless
+    :func:`end_reopening` finds it.
+    """
+    stop: RelayStop = app["relay_stop"]
+    stop.started = True
+    logins = list(_remote_logins.values())
+    for entry in logins:
+        entry.bridge.cancel()
+    idle = [lease for lease in _remote_pool.values() if not lease.busy]
+    for lease in idle:
+        del _remote_pool[lease.key]
+    stop.end(*(entry.instance for entry in logins if last or not entry.done), *(lease.service for lease in idle))
+    if not last:
+        asyncio.get_running_loop().call_later(LOGIN_WAIT, end_reopening, stop)
+
+
+def end_reopening(stop: RelayStop) -> None:
+    """End each remote session that a request in flight opens again: its upstream server can be gone for a long time.
+
+    It repeats every LOGIN_WAIT seconds until the loop stops, for a remote session lost later in the stop.
+    """
+    services = [entry.instance for entry in list(_remote_logins.values())]
+    services += [lease.service for lease in _remote_pool.values() if lease.service]
+    stop.end(*(s for s in services if s._reopen_lock.locked() and not s.lifetime.ended))
+    asyncio.get_running_loop().call_later(LOGIN_WAIT, end_reopening, stop)
+
+
+async def close_remote_pool(app: web.Application) -> None:
+    """End what the last requests returned to the pool, and wait LOGIN_WAIT seconds at most for every end.
+
+    The exit hook of each remote session waits for an end that still runs.
+    """
+    await end_remote_pool(app, last=True)
+    deadline = time.monotonic() + LOGIN_WAIT
+    while any(end.is_alive() for end in app["relay_stop"].ends) and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+
+
 async def lease_remote_service(
     data: dict[str, Any],
     server: str,
@@ -782,6 +859,7 @@ class SessionLaunch:
     licensing: LicensingMode
     input_bridge: InputBridge
     cache_dir: str
+    client_plugins: dict[str, ClientPlugin] | None = None
 
 
 class Launched(NamedTuple):
@@ -811,6 +889,8 @@ def launch_served(
     api_key = caller_key(request)
     policy = session.policy if session else request_policy(request)
     server_config = service_config = policy.service_yaml(service)
+    if session:
+        server_config = service_config = merge_preferences(server_config, data.get("service_config"))
     proxy_param, proxy_providers = session.proxy if session else resolve_handler_proxy(data, service, request)
 
     if session:
@@ -833,7 +913,7 @@ def launch_served(
             )
 
         def lend_server_device() -> Any:
-            """The server's device, with the server's own config back in the dict the service holds as ``self.config``."""
+            """The server's device, with the server's own config and the client's preferences back in ``self.config``."""
             if service_config is not server_config:
                 service_config.clear()
                 service_config.update(server_config)
@@ -851,6 +931,24 @@ def launch_served(
             follows_client = True
         cdm = load_full_cdm(service, profile, data.get("cdm_type") if follows_client else None, key_config)
 
+    server_licenses = session.licensing.server_cdm if session else policy.allows("server_cdm", service)
+
+    def server_cdm_for(system: str, quality: int | None = None) -> Any:
+        """The server's device of ``system``, for a service that licenses with it itself, as a plugin DRM does."""
+        return load_full_cdm(service, profile, system, key_config)
+
+    listed_plugins = (session.client_plugins if session else None) or {}
+
+    def client_cdm_for(system: str, quality: int | None = None) -> Any:
+        """A stand-in of the client's device of the plugin ``system``, with the device facts the client sent.
+
+        A built-in system gets the session's device when it is of that system, as ``ctx.obj.cdm`` holds it.
+        """
+        if not plugins.get(system):
+            return cdm if cdm_system(cdm) == system else None
+        device = listed_plugins.get(system, {}).get("device")
+        return None if device is None else cdm_type_stub(system, facts=device)
+
     anonymous = purpose == SEARCH and getattr(service_module, "ANONYMOUS_SEARCH", False)
     cookies, credential = (
         (None, None) if anonymous else server_login_material(data, service, account, profile, session is not None)
@@ -863,7 +961,13 @@ def launch_served(
         keys["client_device"] = session.licensing.client_device
         keys["client_identity"] = client_identity
     parent_ctx = served_parent(
-        ContextData(config=service_config, cdm=cdm, proxy_providers=proxy_providers, profile=profile),
+        ContextData(
+            config=service_config,
+            cdm=cdm,
+            proxy_providers=proxy_providers,
+            profile=profile,
+            cdm_for=server_cdm_for if server_licenses else client_cdm_for if session else None,
+        ),
         data,
         keys,
         proxy_param,
@@ -1508,7 +1612,7 @@ async def list_tracks_handler(data: dict[str, Any], request: web.Request | None 
                         else:
                             log.debug(f"Episode {episode_key} not in wanted list")
                     elif isinstance(title, Song):
-                        song_key = f"{title.disc}x{title.track}"
+                        song_key = "{}x{}".format(*title.listing_number)
                         if title.matches_wanted(wanted):
                             log.debug(f"Song {song_key} matches wanted list")
                             matching_titles.append(title)
@@ -2695,6 +2799,30 @@ SESSION_TRANSPORT_KEYS = (SessionCreate.__required_keys__ | SessionCreate.__opti
 MAX_CLIENT_CONFIG_BYTES = 16384
 
 
+def supplied_config(supplied: Any) -> dict[str, Any]:
+    """The ``service_config`` a remote client sent, refused unless it is an object under the size cap."""
+    if supplied is None:
+        return {}
+    if not isinstance(supplied, dict) or len(json.dumps(supplied, default=str)) > MAX_CLIENT_CONFIG_BYTES:
+        raise APIError(
+            APIErrorCode.INVALID_INPUT, f"service_config must be an object under {MAX_CLIENT_CONFIG_BYTES} bytes"
+        )
+    return supplied
+
+
+def merge_preferences(service_config: dict[str, Any], supplied: Any) -> dict[str, Any]:
+    """The service config with the client's ``preferences`` merged key by key over the server's, in every remote session."""
+    preferences = supplied_config(supplied).get("preferences")
+    if preferences is None:
+        return service_config
+    if not isinstance(preferences, dict) or not all(map(is_preference, preferences.values())):
+        raise APIError(
+            APIErrorCode.INVALID_INPUT, "service_config.preferences must be an object of strings, numbers or booleans"
+        )
+    own = service_config.get("preferences")
+    return {**service_config, "preferences": {**(own if isinstance(own, dict) else {}), **preferences}}
+
+
 def client_config_overlay(
     service_config: dict[str, Any], allowed: Iterable[str], supplied: Any
 ) -> tuple[dict[str, Any], bool]:
@@ -2704,13 +2832,8 @@ def client_config_overlay(
     When the client sends any scalar value (an identity such as an ESN), the server's scalar values for
     the allowed keys are dropped, so the two identities never mix. With none, the server's stay.
     """
-    allowed = set(allowed)
-    if supplied is None:
-        supplied = {}
-    if not isinstance(supplied, dict) or len(json.dumps(supplied, default=str)) > MAX_CLIENT_CONFIG_BYTES:
-        raise APIError(
-            APIErrorCode.INVALID_INPUT, f"service_config must be an object under {MAX_CLIENT_CONFIG_BYTES} bytes"
-        )
+    allowed = set(allowed) - {"preferences"}
+    supplied = supplied_config(supplied)
 
     def scalar(value: Any) -> bool:
         return isinstance(value, str) or is_whole_number(value)
@@ -2724,6 +2847,8 @@ def client_config_overlay(
     identity = any(key in allowed and scalar(value) for key, value in supplied.items())
     merged = {k: v for k, v in service_config.items() if not identity or k not in allowed or isinstance(v, dict)}
     for key, value in supplied.items():
+        if key == "preferences":
+            continue
         if key not in allowed:
             log.warning(f"Ignoring service_config.{sanitize_log(str(key))}: the service does not take it from a client")
         elif isinstance(value, dict):
@@ -2736,6 +2861,43 @@ def client_config_overlay(
     return merged, identity
 
 
+MAX_CLIENT_PLUGINS_BYTES = 16384
+
+
+def client_plugins(listed: Any) -> dict[str, ClientPlugin] | None:
+    """The DRM plugins that a remote client listed when it created the remote session; None for a client too old to list them."""
+    if listed is None:
+        return None
+
+    def well_formed(entry: Any) -> bool:
+        device = entry.get("device", {}) if isinstance(entry, dict) else None
+        return (
+            isinstance(device, dict)
+            and isinstance(entry.get("version", ""), str)
+            and all(isinstance(value, DEVICE_FACT_TYPES) for value in device.values())
+        )
+
+    if not (
+        isinstance(listed, dict)
+        and all(map(well_formed, listed.values()))
+        and len(json.dumps(listed)) <= MAX_CLIENT_PLUGINS_BYTES
+    ):
+        raise APIError(
+            APIErrorCode.INVALID_INPUT,
+            f"plugins must be an object of plugin versions and device facts under {MAX_CLIENT_PLUGINS_BYTES} bytes",
+        )
+    return listed
+
+
+def refuse_missing_plugins(session: Any, tracks: Tracks) -> None:
+    """Refuse a title with a plugin DRM track that the remote client cannot decrypt, before its track list goes out."""
+    listed = session.client_plugins
+    needed = {drm.plugin_id for t in [*tracks.videos, *tracks.audio] if (drm := custom_drm(t))}
+    if missing := sorted(needed - set(listed or ())):
+        why = "and your unshackle sends no plugin list" if listed is None else "which your unshackle does not have"
+        raise APIError(APIErrorCode.DRM_ERROR, f"This title needs the DRM plugin {missing[0]!r}, {why}")
+
+
 def client_device_cdm(
     data: dict[str, Any], input_bridge: InputBridge | None, server_device: Callable[[], Any] | None = None
 ) -> Any:
@@ -2744,7 +2906,7 @@ def client_device_cdm(
 
     level = data.get("cdm_security_level")
     level = level if is_whole_number(level) else None
-    if not (data.get("cdm_relay") is True and input_bridge is not None):
+    if not (data.get("cdm_relay") is True and input_bridge is not None) or plugins.get(data.get("cdm_type")):
         return cdm_type_stub(str(data.get("cdm_type")), level)
 
     from pywidevine import DeviceTypes
@@ -2765,6 +2927,17 @@ def client_device_cdm(
     )
 
 
+def new_session_id(data: dict[str, Any]) -> str:
+    """The id of the remote session to make: the one its client named, as a canonical UUID version 4, else a new one."""
+    if "session_id" not in data:
+        return str(uuid.uuid4())
+    named = data["session_id"]
+    with suppress(ValueError):
+        if isinstance(named, str) and str(uuid.UUID(named, version=4)) == named:
+            return named
+    raise APIError(APIErrorCode.INVALID_INPUT, "session_id must be the canonical text of a version 4 UUID")
+
+
 async def session_create_handler(data: dict[str, Any], request: web.Request | None = None) -> web.Response:
     """Answer the remote session creation: authenticate + get titles + get tracks + get chapters.
 
@@ -2775,6 +2948,7 @@ async def session_create_handler(data: dict[str, Any], request: web.Request | No
     from unshackle.core.api.session_store import get_session_store, refuse_while_draining
 
     refuse_while_draining()
+    session_id = new_session_id(data)
     service_tag = data.get("service")
     title_id = data.get("title_id")
     profile = client_profile(data)
@@ -2793,99 +2967,11 @@ async def session_create_handler(data: dict[str, Any], request: web.Request | No
         )
 
     try:
-        proxy_param, proxy_providers = await asyncio.to_thread(resolve_handler_proxy, data, normalized_service, request)
-
-        import uuid as uuid_mod
-
-        session_id = str(uuid_mod.uuid4())
-        api_key = caller_key(request)
-        policy = request_policy(request)
-        session_cache_dir = f"_sessions/{api_key_namespace(request)}/{session_id}/{normalized_service}"
-
-        server_account = server_account_for(policy, normalized_service)
-        if server_account:
-            region = data.get("proxy_region") or data.get("client_region")
-            if region is not None and not (isinstance(region, str) and re.fullmatch(r"[A-Za-z]{2}", region)):
-                raise APIError(APIErrorCode.INVALID_INPUT, "proxy_region must be a two-letter country code.")
-            if region is None and data.get("no_proxy"):
-                region = await asyncio.to_thread(server_region)
-            profile = next_server_profile(normalized_service, region)
-            log.info(f"Using server account '{sanitize_log(profile or 'default')}' for {normalized_service}")
-
-        licensing = session_licensing(policy, normalized_service, data)
-        bridge = InputBridge()
-        log_buffer = None if server_account else SessionLogBuffer()
-        service_class_name = getattr(Services.load(normalized_service), "__name__", normalized_service)
-
-        purpose = SessionLaunch(
-            (proxy_param, proxy_providers), policy, server_account, licensing, bridge, session_cache_dir
-        )
-
-        def build_service() -> Launched:
-            with capture_service_logs(service_class_name, log_buffer):
-                return launch_served(purpose, data, normalized_service, title_id, profile, request)
-
-        service_instance, cookies, credential, launched_licensing = await asyncio.to_thread(build_service)
-        licensing = launched_licensing or licensing
-        if log_buffer:
-            service_instance.log = SessionLogMirror(service_instance.log, log_buffer)
-        session_cache_tag = None if server_account else session_cache_dir
-
-        cache_data = data.get("cache", {})
-        client = data.get("client")
-        store = get_session_store()
-        try:
-            if cache_data and session_cache_tag:
-                await asyncio.to_thread(write_client_cache, cache_data, session_cache_tag)
-            session = await store.create(
-                normalized_service,
-                service_instance,
-                session_id=session_id,
-                owner_key=api_key,
-                creator_ip=request.remote if request else None,
-                server_account=(profile or "default") if server_account else None,
-                cache_tag=session_cache_tag,
-                policy=policy,
-                licensing=licensing,
-                client_auth=not server_account
-                and (cookies is not None or credential is not None or bool(cache_data and session_cache_tag)),
-                # Echoed to every dashboard viewer, so cap what an arbitrary client can push into it.
-                client=client if isinstance(client, dict) and len(json.dumps(client, default=str)) <= 4096 else {},
-                input_bridge=bridge,
-                log_buffer=log_buffer,
-            )
-        except BaseException:
-            if store.peek(session_id) is None:
-                SessionStore.cleanup_cache_dir(session_cache_tag)
-            raise
-
-        async def run_auth() -> None:
-            try:
-                await asyncio.to_thread(service_instance.authenticate, cookies, credential)
-                if not server_account:
-                    session.client_auth = True
-                bridge.login_status = AuthStatus.AUTHENTICATED
-            except (Exception, SystemExit) as e:
-                log.exception("Auth failed for session %s", session_id)
-                session.auth_error = redact_secrets(str(e))
-                bridge.login_status = AuthStatus.FAILED
-            finally:
-                session.channel.send(status_message(session))
-                if store.peek(session_id) is not session:
-                    SessionStore.cleanup_cache_dir(session_cache_tag)
-
-        store.track_login(asyncio.create_task(run_auth()))
-
-        return web.json_response(
-            SessionCreated(
-                session_id=session.session_id,
-                service=normalized_service,
-                status=AuthStatus.AUTHENTICATING,
-                server_account=server_account,
-                **licensing.created_fields(),
-            )
-        )
-
+        address = request.remote if request else None
+        named = "session_id" in data
+        pending = PendingCreate(session_id, normalized_service, caller_key(request), address, named)
+        async with get_session_store().creating(pending):
+            return await create_session(data, request, title_id, profile, pending)
     except APIError:
         raise
     except (Exception, SystemExit) as e:
@@ -2896,6 +2982,116 @@ async def session_create_handler(data: dict[str, Any], request: web.Request | No
             context={"operation": "session_create", "service": service_tag, "title_id": title_id},
             debug_mode=debug_mode,
         )
+
+
+async def create_session(
+    data: dict[str, Any],
+    request: web.Request | None,
+    title_id: str,
+    profile: str | None,
+    pending: PendingCreate,
+) -> web.Response:
+    """Build the service of a remote session, store the session and start its login, unless its client ends it first.
+
+    The cache directory has a name of its own, as the create that replaces this one has the same session id.
+    """
+    from unshackle.core.api.session_store import get_session_store
+
+    normalized_service = pending.service_tag
+    proxy_param, proxy_providers = await asyncio.to_thread(resolve_handler_proxy, data, normalized_service, request)
+
+    policy = request_policy(request)
+    session_id = pending.session_id
+    session_cache_dir = f"_sessions/{api_key_namespace(request)}/{uuid.uuid4()}/{normalized_service}"
+
+    server_account = server_account_for(policy, normalized_service)
+    session_cache_tag = None if server_account else session_cache_dir
+    if server_account:
+        region = data.get("proxy_region") or data.get("client_region")
+        if region is not None and not (isinstance(region, str) and re.fullmatch(r"[A-Za-z]{2}", region)):
+            raise APIError(APIErrorCode.INVALID_INPUT, "proxy_region must be a two-letter country code.")
+        if region is None and data.get("no_proxy"):
+            region = await asyncio.to_thread(server_region)
+        profile = next_server_profile(normalized_service, region)
+        log.info(f"Using server account '{sanitize_log(profile or 'default')}' for {normalized_service}")
+
+    licensing = session_licensing(policy, normalized_service, data)
+    listed_plugins = client_plugins(data.get("plugins"))
+    bridge = InputBridge()
+    log_buffer = None if server_account else SessionLogBuffer()
+    service_class_name = getattr(Services.load(normalized_service), "__name__", normalized_service)
+
+    purpose = SessionLaunch(
+        (proxy_param, proxy_providers), policy, server_account, licensing, bridge, session_cache_dir, listed_plugins
+    )
+
+    def build_service() -> Launched:
+        with capture_service_logs(service_class_name, log_buffer):
+            return launch_served(purpose, data, normalized_service, title_id, profile, request)
+
+    cache_data = data.get("cache", {})
+    client = data.get("client")
+    store = get_session_store()
+    try:
+        pending.require_live()
+        service_instance, cookies, credential, launched_licensing = await asyncio.to_thread(build_service)
+        licensing = launched_licensing or licensing
+        if log_buffer:
+            service_instance.log = SessionLogMirror(service_instance.log, log_buffer)
+        if cache_data and session_cache_tag:
+            await asyncio.to_thread(write_client_cache, cache_data, session_cache_tag)
+        session = await store.create(
+            normalized_service,
+            service_instance,
+            owner_key=pending.owner_key,
+            creator_ip=pending.creator_ip,
+            server_account=(profile or "default") if server_account else None,
+            cache_tag=session_cache_tag,
+            policy=policy,
+            licensing=licensing,
+            client_auth=not server_account
+            and (cookies is not None or credential is not None or bool(cache_data and session_cache_tag)),
+            # Echoed to every dashboard viewer, so cap what an arbitrary client can push into it.
+            client=client if isinstance(client, dict) and len(json.dumps(client, default=str)) <= 4096 else {},
+            input_bridge=bridge,
+            log_buffer=log_buffer,
+            pending=pending,
+            client_plugins=listed_plugins,
+        )
+        if store.peek(session_id) is not session:
+            pending.refuse()
+    except BaseException:
+        entry = store.peek(session_id)
+        if entry is None or entry.cache_tag != session_cache_tag:
+            await SessionStore.remove_cache_dirs([session_cache_tag])
+        raise
+
+    async def run_auth() -> None:
+        try:
+            await asyncio.to_thread(service_instance.authenticate, cookies, credential)
+            if not server_account:
+                session.client_auth = True
+            bridge.login_status = AuthStatus.AUTHENTICATED
+        except (Exception, SystemExit) as e:
+            log.exception("Auth failed for session %s", session_id)
+            session.auth_error = redact_secrets(str(e))
+            bridge.login_status = AuthStatus.FAILED
+        finally:
+            session.channel.send(status_message(session))
+            if store.peek(session_id) is not session:
+                SessionStore.cleanup_cache_dir(session_cache_tag)
+
+    store.track_login(asyncio.create_task(run_auth()))
+
+    return web.json_response(
+        SessionCreated(
+            session_id=session.session_id,
+            service=normalized_service,
+            status=AuthStatus.AUTHENTICATING,
+            server_account=server_account,
+            **licensing.created_fields(),
+        )
+    )
 
 
 async def session_titles_handler(session_id: str, request: web.Request | None = None) -> web.Response:
@@ -2910,7 +3106,7 @@ async def session_titles_handler(session_id: str, request: web.Request | None = 
 
     try:
         service_instance = session.service_instance
-        async with session.lock:
+        async with session.work():
             try:
                 titles = await asyncio.to_thread(service_instance.get_titles)
             finally:
@@ -2926,7 +3122,10 @@ async def session_titles_handler(session_id: str, request: web.Request | None = 
             serialized_titles.append(serialize_title(t, service_instance))
         SessionStore.publish_update(session)
 
-        return web.json_response(TitlesReply(session_id=session_id, titles=serialized_titles))
+        reply = TitlesReply(session_id=session_id, titles=serialized_titles)
+        if collection := serialize_music(titles):
+            reply["collection"] = collection
+        return web.json_response(reply)
 
     except (Exception, SystemExit) as e:
         log.exception("Error getting titles")
@@ -3034,12 +3233,13 @@ async def session_tracks_handler(
 
     try:
         service_instance = session.service_instance
-        async with session.lock:
+        async with session.work():
             try:
                 tracks = await asyncio.to_thread(probed_tracks, service_instance, title)
             finally:
                 session.touch()
 
+            refuse_missing_plugins(session, tracks)
             session.add_tracks(str(title_id), tracks)
             SessionStore.publish_update(session)
 
@@ -3074,6 +3274,7 @@ async def session_tracks_handler(
             sample_decrypt_tracks=[
                 str(t.id) for t in [*tracks.videos, *tracks.audio] if service_instance.decrypts_samples(t)
             ],
+            fairplay_bridge=service_instance.fairplay_bridge() is not None,
         )
 
         reply = await asyncio.to_thread(
@@ -3086,6 +3287,8 @@ async def session_tracks_handler(
         )
         return web.json_response({**reply, **snapshot, **session_fields})
 
+    except APIError:
+        raise
     except (Exception, SystemExit) as e:
         log.exception(f"Error getting tracks for title {sanitize_log(title_id)}")
         debug_mode = request.app.get("debug_api", False) if request else False
@@ -3127,7 +3330,7 @@ async def session_segments_handler(
                 )
             tracks[track_id] = track
 
-        async with session.lock:
+        async with session.work():
             urls = await asyncio.to_thread(lambda: {track_id: served_url(t) for track_id, t in tracks.items()})
             headers, cookies = client_session_auth(session)
 
@@ -3275,184 +3478,40 @@ async def get_validated_session(session_id: str, request: web.Request | None) ->
     behind a reverse proxy every caller shares the proxy's address, so the IP check
     (kept as defence in depth) cannot distinguish users on its own.
     """
-    import hmac
-
     from unshackle.core.api.session_store import get_session_store
 
     store = get_session_store()
     session = await store.get(session_id)
     if not session:
-        raise APIError(
-            APIErrorCode.SESSION_NOT_FOUND,
-            f"Session not found or expired: {session_id}",
-            details={"session_id": session_id},
-        )
-    if session.owner_key is not None and request is not None:
-        if not hmac.compare_digest(caller_key(request), session.owner_key):
-            raise APIError(
-                APIErrorCode.FORBIDDEN,
-                "Session access denied",
-            )
-    if session.creator_ip and request and request.remote != session.creator_ip:
-        raise APIError(
-            APIErrorCode.FORBIDDEN,
-            "Session access denied",
-        )
+        raise session_not_found(session_id)
+    if request is not None and not holds(session, caller_key(request), request.remote):
+        raise APIError(APIErrorCode.FORBIDDEN, "Session access denied")
+    session.presence.seen()
     return session
 
 
-PROXY_URI = re.compile(r"^(https?://|socks)")
-
-
-def local_proxy_refusal(proxy: str) -> str | None:
-    """Why an http(s) or socks proxy URI may reach the server's own machine or network, or None when it cannot.
-
-    The host must be a plain DNS name or an IP literal: an HTTP client that follows the WHATWG URL standard
-    reads a backslash or a percent-escape in the authority differently from ``urlsplit``.
-    """
-    if not PROXY_URI.match(proxy):
-        return None
-    try:
-        host = urlsplit(proxy).hostname or ""
-    except ValueError:
-        host = ""
-    literal = is_ip_literal(host)
-    if "\\" in proxy or not (literal or re.fullmatch(r"[a-z0-9._-]+", host)):
-        return "Proxy URI has no plain host name or IP address"
-    if literal or is_loopback(proxy):
-        addresses = {host}
-    else:
-        try:
-            addresses = {str(info[4][0]) for info in socket.getaddrinfo(host, None)}
-        except (socket.gaierror, UnicodeError):
-            return f"Proxy host {sanitize_log(host)} does not resolve"
-        # shortcut: the HTTP client resolves the name again when it connects, so a name whose answer changes after this
-        # check still reaches a local address; pin the checked IP into http and socks URIs (an https proxy needs its name
-        # for TLS) when a client that controls its own DNS is in scope.
-    if not all(is_public_ip(address) for address in addresses):
-        return f"Proxy host {sanitize_log(host)} is not a public address"
-    return None
+def proxy_grant(request: web.Request | None = None) -> api_proxy.ProxyGrant:
+    """The proxy grant of the caller's API key."""
+    policy = request_policy(request)
+    return api_proxy.ProxyGrant(
+        server_proxy=policy.allows("server_proxy"),
+        local_proxy=policy.local_proxy,
+        owner=request_secret_key(request) if request else None,
+    )
 
 
 def resolve_handler_proxy(
     data: dict[str, Any], normalized_service: str, request: web.Request | None = None
-) -> tuple[str | None, list]:
-    """Get the proxy and the proxy providers for an API request.
-
-    ``server_proxy`` on the calling API key decides whether the server spends its own proxy
-    subscriptions on this client. Without it the proxy-provider list stays empty, so the server
-    rejects a country code in ``proxy``, and a client in another region must send a full proxy
-    URI or ``no_proxy``. The returned list reaches ``ContextData.proxy_providers``, so the same gate
-    also governs the geofence auto-proxy in ``Service.__init__``.
-
-    The client region is the client-reported ``client_region`` field: an identifier, not a
-    security boundary, because the spend gate is ``server_proxy`` on the API key. A client that
-    reports no region, and an unknown region on either side, never blocks the request.
-    """
-    proxy_param = data.get("proxy")
-    no_proxy = data.get("no_proxy", False)
-    proxy_providers: list = []
-    policy = request_policy(request)
-    allowed = policy.allows("server_proxy")
-
-    if (
-        proxy_param
-        and (PROXY_URI.match(str(proxy_param)) or str(proxy_param).startswith(("controld://", "tunnel:")))
-        and server_account_for(policy, normalized_service)
-    ):
-        raise APIError(
-            APIErrorCode.FORBIDDEN,
-            "A server-account service takes a country code or no proxy, not a proxy URI",
-            details={"service": normalized_service},
-        )
-
-    if isinstance(proxy_param, str) and not no_proxy and not policy.local_proxy:
-        refusal = local_proxy_refusal(proxy_param)
-        if refusal:
-            raise APIError(APIErrorCode.INVALID_PROXY, refusal, details={"service": normalized_service})
-
-    if isinstance(proxy_param, str) and proxy_param.startswith("tunnel:") and not no_proxy:
-        proxy_param = tunnel_proxy(
-            proxy_param.removeprefix("tunnel:"), request_secret_key(request) if request else None
-        )
-        if not proxy_param:
-            raise APIError(
-                APIErrorCode.INVALID_PROXY,
-                "The tunnel for this proxy is not open. Run the command again.",
-                details={"service": normalized_service},
-            )
-
-    if allowed and not no_proxy:
-        proxy_providers = initialize_proxy_providers(quiet=True)
-
-    if proxy_param and not no_proxy:
-        try:
-            proxy_param = resolve_proxy(proxy_param, proxy_providers)
-        except ValueError as e:
-            if allowed:
-                raise APIError(
-                    APIErrorCode.INVALID_PROXY,
-                    f"Proxy error: {redact_text(str(e))}",
-                    details={"proxy": redact_text(data.get("proxy")), "service": normalized_service},
-                ) from e
-            raise APIError(
-                APIErrorCode.INVALID_PROXY,
-                "This server does not resolve country codes into proxies, pass a full proxy URI",
-                details={"service": normalized_service},
-            ) from None
-        if not PROXY_URI.match(proxy_param or ""):
-            raise APIError(
-                APIErrorCode.INVALID_PROXY,
-                "Proxy URI has no http, https or socks scheme",
-                details={"service": normalized_service},
-            )
-
-    client_region = data.get("client_region")
-    if client_region is not None and not isinstance(client_region, str):
-        raise APIError(
-            APIErrorCode.INVALID_INPUT,
-            "client_region must be a string country code.",
-            details={"service": normalized_service},
-        )
-
-    if not proxy_param and not no_proxy and client_region and (proxy_providers or not allowed):
-        try:
-            from unshackle.core.utils.ip_info import get_ip_info
-
-            server_ip_info = get_ip_info(None, cached=True)
-            server_region = server_ip_info.get("country", "").lower() if server_ip_info else None
-        except Exception as e:
-            log.debug(f"Server region lookup failed: {e!r}")
-            server_region = None
-
-        geoblock: Any = ()
-        with suppress(KeyError):  # a relayed tag need not be installed on this server
-            geoblock = getattr(Services.load(normalized_service), "GEOBLOCK", ()) or ()
-        if client_region.lower() in {x.lower() for x in geoblock}:
-            raise APIError(
-                APIErrorCode.GEOFENCE,
-                f"Service is not available in your region ({client_region.upper()})",
-                details={"service": normalized_service},
-            )
-
-        in_client_region = bool(server_region) and server_region == client_region.lower()
-        if not allowed:
-            if server_region and not in_client_region:
-                raise APIError(
-                    APIErrorCode.INVALID_PROXY,
-                    "This server is in a different region from yours, pass --proxy or --no-proxy",
-                    details={"service": normalized_service},
-                )
-        elif in_client_region:
-            log.info(f"Server already in client region '{sanitize_log(client_region)}', no proxy needed")
-        elif REGION_QUERY.fullmatch(client_region):
-            try:
-                proxy_param = resolve_proxy(client_region, proxy_providers)
-                log.info(f"Using server proxy for client region '{sanitize_log(client_region)}'")
-            except ValueError:
-                log.debug(f"No server proxy available for client region '{sanitize_log(client_region)}'")
-
-    return proxy_param, proxy_providers
+) -> api_proxy.ProxyDecision:
+    """The proxy and the proxy providers for an API request, from :func:`api_proxy.decide`."""
+    return api_proxy.decide(
+        proxy_grant(request),
+        normalized_service,
+        data.get("proxy"),
+        data.get("client_region"),
+        data.get("no_proxy", False),
+        server_account=lambda: server_account_for(request_policy(request), normalized_service),
+    )
 
 
 def handle_proxy_license(
@@ -3462,8 +3521,13 @@ def handle_proxy_license(
     challenge_b64: str | None,
     drm_type: str,
     certificate: bool = False,
+    pssh_b64: str | None = None,
 ) -> web.Response:
-    """Forward a client CDM challenge to the service license endpoint, or to its certificate hook with ``certificate``."""
+    """Forward a client CDM challenge to the service license endpoint, or to its certificate hook with ``certificate``.
+
+    ``pssh_b64`` is the PSSH of the header the challenge is for. It goes to the service as on the local path:
+    ``pssh`` (a Widevine PSSH) or ``pssh_b64`` (PlayReady), and ``call_licence`` drops it for a service that refuses it.
+    """
     import base64
 
     if not challenge_b64:
@@ -3490,19 +3554,19 @@ def handle_proxy_license(
                     {"challenge": challenge_bytes, "title": title, "track": track},
                 )
             )
-        elif drm_type == "widevine":
-            license_blob = service.get_widevine_license(
-                **declared_kwargs(
-                    service.get_widevine_license, {"challenge": challenge_bytes, "title": title, "track": track}
-                )
-            )
         else:
-            challenge_str = challenge_bytes.decode("utf-8", errors="replace")
-            license_blob = service.get_playready_license(
-                **declared_kwargs(
-                    service.get_playready_license, {"challenge": challenge_str, "title": title, "track": track}
-                )
-            )
+            challenge: bytes | str
+            relayed: dict[str, Any]
+            if drm_type == "widevine":
+                from pywidevine.pssh import PSSH
+
+                challenge = challenge_bytes
+                relayed = {"pssh": PSSH(pssh_b64)} if pssh_b64 else {}
+            else:
+                challenge = challenge_bytes.decode("utf-8", errors="replace")
+                relayed = {"pssh_b64": pssh_b64} if pssh_b64 else {}
+            licence = partial(service_licence, service, drm_type, title=title, track=track)
+            license_blob = call_licence(licence, challenge, **relayed)
     except APIError:
         raise
     except (Exception, SystemExit) as exc:
@@ -3548,19 +3612,16 @@ async def session_segment_filter_handler(
     def unwanted_segments() -> list[str]:
         import m3u8
 
-        response = session.service_instance.session.get(track.url)
-        if not getattr(response, "ok", True):
-            raise ValueError(f"playlist request failed: {response.status_code}")
-        playlist = m3u8.loads(utf8_text(response), uri=str(track.url))
+        playlist = m3u8.loads(track.playlist_text(session.service_instance.session), uri=str(track.url))
         return [segment.absolute_uri for segment in playlist.segments if segment_filter(segment)]
 
-    try:
-        async with session.lock:
+    async with session.work():
+        try:
             unwanted = await asyncio.to_thread(unwanted_segments)
-    except (Exception, SystemExit):
-        # `from None`: a debug-mode traceback would otherwise carry the service's exception chain
-        log.exception(f"Error running the segment filter for track {sanitize_log(str(track_id))}")
-        raise APIError(APIErrorCode.SERVICE_ERROR, "Could not run the segment filter for this track") from None
+        except (Exception, SystemExit):
+            # `from None`: a debug-mode traceback would otherwise carry the service's exception chain
+            log.exception(f"Error running the segment filter for track {sanitize_log(str(track_id))}")
+            raise APIError(APIErrorCode.SERVICE_ERROR, "Could not run the segment filter for this track") from None
 
     return web.json_response(SegmentFilterReply(unwanted=unwanted))
 
@@ -3608,7 +3669,7 @@ async def session_samples_handler(
         return web.Response(body=cbcs.pack_samples(decrypter(samples)), content_type="application/octet-stream")
 
     try:
-        async with session.lock:
+        async with session.work():
             return await asyncio.to_thread(run)
     except APIError:
         raise
@@ -3634,7 +3695,7 @@ async def session_license_handler(
     session = await get_validated_session(session_id, request)
     require_authenticated(session)
 
-    async with session.lock:
+    async with session.work():
         return await asyncio.to_thread(license_response, data, session, session_id, request)
 
 
@@ -3671,6 +3732,8 @@ def license_response(data: LicenseRequest, session: Any, session_id: str, reques
             response["drm_types"] = batch.drm_types
         if batch.capped_tracks:
             response["capped_tracks"] = batch.capped_tracks
+        if batch.bridge_kids:
+            response["bridge_kids"] = batch.bridge_kids
         return web.json_response(response)
 
     if not track_id:
@@ -3688,6 +3751,12 @@ def license_response(data: LicenseRequest, session: Any, session_id: str, reques
         title = server_keys.find_title_for_track(track_id, session)
         service = session.service_instance
 
+        custom = custom_drm(track)
+        if device_licensed(custom) and mode == "server_cdm":
+            plugin_sources: dict[str, str] = {}
+            keys = server_keys.plugin_keys(session, track, custom, plugin_sources)
+            return web.json_response(LicenseReply(keys=keys, vault_keys=list(plugin_sources)))
+
         cipher = whole_file_cipher(track)
         if cipher is not None and (mode == "server_cdm" or cipher.key is not None):
             if vault_only and cipher.key is None:
@@ -3704,7 +3773,7 @@ def license_response(data: LicenseRequest, session: Any, session_id: str, reques
 
         pssh_b64 = data.get("pssh")
         if pssh_b64 or mode == "server_cdm":
-            ensure_track_drm(track, getattr(service, "session", None))
+            ensure_track_drm(track, getattr(service, "session", None), bridge=service.fairplay_bridge() is not None)
 
         if mode == "server_cdm":
             # The server's config.cdm mapping decides the DRM system, as in the batch path.
@@ -3746,17 +3815,28 @@ def license_response(data: LicenseRequest, session: Any, session_id: str, reques
             server_keys.note_served_keys(session, keys, key_sources)
             return web.json_response(LicenseReply(keys=keys, vault_keys=list(key_sources), drm_type=server_drm_type))
 
+        if pssh_b64 and not track.drm and service.fairplay_bridge():
+            raise APIError(
+                APIErrorCode.DRM_ERROR,
+                f"The server read no key ID of track {track_log_label(track)} for the FairPlay bridge",
+            )
         if pssh_b64:
-            server_keys.require_track_pssh(track, pssh_b64, drm_type)
-            if drm_type == "playready":
-                track.pr_pssh = pssh_b64
+            try:
+                server_keys.require_track_pssh(track, pssh_b64, drm_type)
+                if drm_type == "playready":
+                    track.pr_pssh = pssh_b64
+            except APIError as e:
+                log.debug(f"Relaying track {track_log_label(track)} without the client PSSH: {e.message}")
+                pssh_b64 = None
 
         certificate = data.get("is_certificate") is True
         if licensing.server_device and not certificate:
             denied = server_keys.live_licence_refusal(session, track)
             if denied:
                 raise denied
-        return handle_proxy_license(service, title, track, challenge_b64, drm_type, certificate=certificate)
+        return handle_proxy_license(
+            service, title, track, challenge_b64, drm_type, certificate=certificate, pssh_b64=pssh_b64
+        )
 
     except APIError:
         raise
@@ -3838,7 +3918,7 @@ async def session_keys_handler(data: TrackKeys, session_id: str, request: web.Re
     def named_kids() -> set[str]:
         track = session.tracks.get(track_id) if isinstance(track_id, str) else None
         if track is not None:
-            ensure_track_drm(track, getattr(service, "session", None))
+            ensure_track_drm(track, getattr(service, "session", None), bridge=service.fairplay_bridge() is not None)
         return {kid.hex for t in list(session.tracks.values()) for drm in t.drm or [] for kid in real_kids(drm)}
 
     def store(named: set[str]) -> tuple[Any, dict[Any, str]]:
@@ -3857,7 +3937,7 @@ async def session_keys_handler(data: TrackKeys, session_id: str, request: web.Re
         return vaults, new
 
     try:
-        async with session.lock:
+        async with session.work():
             named = await asyncio.to_thread(named_kids)
         vaults, new = await asyncio.to_thread(store, named)
         if new:
@@ -3887,11 +3967,17 @@ async def session_info_handler(session_id: str, request: web.Request | None = No
 
 
 async def session_delete_handler(session_id: str, request: web.Request | None = None) -> web.Response:
-    """Delete a remote session, return updated cache files, and clean up server-side data."""
+    """Delete a remote session, return updated cache files, and clean up server-side data.
+
+    A create that the same API key still has in progress under the id ends with no remote session and no cache to return.
+    """
     from unshackle.core.api.session_store import get_session_store
 
-    session = await get_validated_session(session_id, request)
     store = get_session_store()
+    ended = store.end_pending(session_id, caller_key(request), request.remote if request else None)
+    if ended and store.peek(session_id) is None:
+        return web.json_response(SessionClosed(status="ok"))
+    session = await get_validated_session(session_id, request)
 
     session.end()
     cache_tag = session.cache_tag

@@ -3,6 +3,7 @@ import logging
 import click
 import requests
 
+from unshackle.core import process_exit
 from unshackle.core.proxies.resolve import load_proxy_providers
 from unshackle.core.remote_service import remote_client, resolve_proxy_arg, start_tunnel
 from unshackle.core.tunnel import CHECK_ROUTE
@@ -18,6 +19,7 @@ from unshackle.core.utils.redact import safe_display_url
 @click.option(
     "--proxy", type=str, default=None, help="Check the tunnel through this proxy, as --local-proxy --proxy does."
 )
+@process_exit.unwinding()
 def tunnel_test(server: str | None, proxy: str | None) -> None:
     """Check --local-proxy before a real --remote run.
 
@@ -38,12 +40,13 @@ def tunnel_test(server: str | None, proxy: str | None) -> None:
     log.info(f"Step 1: this machine exits at {local['ip']} ({str(local.get('country', '?')).upper()})")
 
     client = remote_client(server)
-    tunnel = start_tunnel(client, proxy)
-    log.info(f"Step 2: opened a tunnel to {safe_display_url(client.server_url)}")
     try:
+        tunnel = start_tunnel(client, proxy)
+        log.info(f"Step 2: opened a tunnel to {safe_display_url(client.server_url)}")
         remote = client.get(f"{CHECK_ROUTE}?id={tunnel.id}")
     finally:
-        tunnel.stop()
+        if client.tunnel:
+            client.tunnel.stop()
 
     country = str(remote.get("country", "?")).upper()
     # one exit can answer over IPv4 here and IPv6 there, so a matching country also passes

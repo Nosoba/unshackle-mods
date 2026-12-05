@@ -41,7 +41,7 @@ from unshackle.core.remote_protocol import (
     PromptReply,
     SessionInfo,
 )
-from unshackle.core.remote_service import RemoteError, quiet, ws_headers
+from unshackle.core.remote_service import RemoteError, cancelled, pause, quiet, require_run, ws_headers
 from unshackle.core.tunnel import HEARTBEAT, retry_after, run_loop
 
 if TYPE_CHECKING:
@@ -57,6 +57,7 @@ CONNECT_TIMEOUT = 10.0
 RECONNECT_DELAY = 1.0
 GONE_STATUSES = (401, 403, 404)  # the API key or the remote session is gone, so a reconnect cannot help
 SEND_TIMEOUT = 10.0
+CDM_CLOSE_TIMEOUT = 5.0
 KEPT_ANSWERS = 64
 LEVELS = logging.getLevelNamesMapping()
 
@@ -78,7 +79,7 @@ class ServerMessages:
         self.cdm_sessions: dict[str, bytes] = {}
 
     def route(self, route: str) -> str:
-        return route.format(session_id=self.service._session_id)
+        return route.format(session_id=self.service.lifetime.require_session())
 
     def show_logs(self, records: list[LogRecord]) -> None:
         """Log the service's server-side records here, each once: a record that the other path brought is skipped."""
@@ -126,20 +127,24 @@ class ServerMessages:
 
     def note_waiting(self, seen: int) -> None:
         """Show the last service log lines while the login waits on the user (a pair code, an approval link)."""
-        if self.log_seq == seen and self.recent_logs:
+        if self.log_seq == seen and self.recent_logs and not cancelled():
             notice = "\n".join(self.recent_logs)
             if notice != self.service.auth_notice:
                 self.service.auth_notice = notice
                 show_notice(notice, self.service.auth_qr)
 
     def close_cdm_sessions(self) -> None:
-        """Close the local CDM sessions that the server's calls opened; best effort."""
+        """Close the local CDM sessions that the server's calls opened; best effort, without a long wait on a running call."""
         cdm = self.service.local_cdm
-        with self.cdm_lock:
+        if not self.cdm_lock.acquire(timeout=CDM_CLOSE_TIMEOUT):
+            return
+        try:
             for session_id in self.cdm_sessions.values():
                 with contextlib.suppress(Exception):
                     cdm.close(session_id)
             self.cdm_sessions.clear()
+        finally:
+            self.cdm_lock.release()
 
     def login_done(self) -> None:
         self.close_cdm_sessions()
@@ -174,6 +179,7 @@ class PollingChannel:
         deadline = time.monotonic() + timeout
         try:
             while time.monotonic() < deadline:
+                require_run()
                 if (step or self.auth_step)():
                     return
             raise RemoteError("Remote authentication timed out", ClientErrorKind.AUTH)
@@ -199,7 +205,7 @@ class PollingChannel:
         elif status == AuthStatus.PENDING_INPUT:
             self.answer(self.messages.ask_user(resp.get("prompt") or "Enter input: ", resp.get("qr")))
         else:
-            time.sleep(AUTH_POLL_INTERVAL)
+            pause(AUTH_POLL_INTERVAL)
         return False
 
     def answer(self, response: str) -> None:
@@ -230,6 +236,8 @@ class PollingChannel:
 
     def runs_service_code(self, endpoint: str) -> bool:
         """Whether a request to *endpoint* runs service code on the server, which can make CDM calls."""
+        if self.service._session_id is None:
+            return False
         own = {self.messages.route(route) for route in (PROMPT_ROUTE, LOGS_ROUTE, SAMPLES_ROUTE)}
         return endpoint.startswith(self.messages.route(SESSION_ROUTE) + "/") and endpoint.partition("?")[0] not in own
 
@@ -281,7 +289,7 @@ class PollingChannel:
 
         A relay failure must never break the operation itself, so this method swallows every error.
         """
-        if not self.service._session_id:
+        if not self.service._session_id or cancelled():
             return
         with self.drain_lock:
             try:
@@ -326,12 +334,13 @@ class WebSocketChannel:
         self.ws: aiohttp.ClientWebSocketResponse | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.task: asyncio.Task[None] | None = None
+        self.stopped = False
         self.thread = Thread(target=run_loop, args=(self.run,), name=f"{self.service.service_tag}-channel", daemon=True)
 
     def open(self, timeout: float = CONNECT_TIMEOUT) -> bool:
         """Connect once; False when the server or a gateway refuses the channel, or the connection fails."""
         self.thread.start()
-        self.attempted.wait(timeout)
+        pause(timeout, self.attempted)
         if not self.connected.is_set():
             self.close()
             return False
@@ -340,8 +349,10 @@ class WebSocketChannel:
     async def run(self) -> None:
         self.loop, self.task = asyncio.get_running_loop(), asyncio.current_task()
         try:
-            await self.connect()
-        except asyncio.CancelledError:
+            if not self.stopped:
+                with quiet():
+                    await self.connect()
+        except (asyncio.CancelledError, RemoteError):
             pass
         finally:
             self.attempted.set()
@@ -462,7 +473,7 @@ class WebSocketChannel:
                 f"Remote auth failed: {self.error or 'Authentication failed on server'}", ClientErrorKind.AUTH
             )
         seen = self.messages.log_seq
-        if not self.changed.wait(AUTH_POLL_INTERVAL) and self.status == AuthStatus.AUTHENTICATING:
+        if not pause(AUTH_POLL_INTERVAL, self.changed) and self.status == AuthStatus.AUTHENTICATING:
             self.messages.note_waiting(seen)
         return False
 
@@ -483,6 +494,7 @@ class WebSocketChannel:
         return self.draining_now if self.connected.is_set() else self.fallback.draining()
 
     def close(self) -> None:
+        self.stopped = True
         if self.loop and self.task and self.thread.is_alive():
             with contextlib.suppress(RuntimeError):  # the loop closes before its thread ends
                 self.loop.call_soon_threadsafe(self.task.cancel)
@@ -500,8 +512,9 @@ def open_channel(service: RemoteService) -> Channel:
     fallback = PollingChannel(messages)
     if service.client.no_channel:
         return fallback
-    channel = WebSocketChannel(messages, fallback)
+    channel = service.lifetime.channel = WebSocketChannel(messages, fallback)
     if channel.open():
         return channel
+    service.lifetime.require_open()
     service.client.no_channel = True
     return fallback

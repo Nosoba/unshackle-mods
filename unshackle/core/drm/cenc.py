@@ -20,8 +20,8 @@ from unshackle.core.config import config
 from unshackle.core.constants import AnyTrack
 from unshackle.core.drm import key_args as drm_key_args
 from unshackle.core.drm.decrypters import decrypt_cenc, mp4decrypt, shaka_decrypt
-from unshackle.core.drm.verify import PIFF_TENC
-from unshackle.core.session import AnySession, utf8_text
+from unshackle.core.drm.verify import PIFF_TENC, TENC, has_encrypted_entry, walk
+from unshackle.core.session import AnySession
 from unshackle.core.utilities import get_boxes
 from unshackle.core.utils import run_proxy
 from unshackle.core.utils.subprocess import ffprobe
@@ -101,6 +101,32 @@ def init_kid(init_data: bytes) -> UUID | None:
     return None
 
 
+def init_pssh_kid(init_data: bytes) -> UUID | None:
+    """The one real KID that every pssh box of an init segment with a tenc names, or None for none or several."""
+    from unshackle.core.drm.playready import PlayReady
+    from unshackle.core.drm.widevine import Widevine
+
+    if not any(get_boxes(init_data, b"tenc")):
+        return None
+    drm_classes: dict[UUID, type[CencDrm]] = {WIDEVINE_ID: Widevine, PLAYREADY_ID: PlayReady}
+    kids: set[UUID] = set()
+    for box in get_boxes(init_data, b"pssh"):
+        kids.update(box.key_IDs or [])
+        if drm_class := drm_classes.get(box.system_ID):
+            try:
+                kids.update(drm_class.from_pssh_box(box, None).kids)
+            except drm_class.Exceptions.KIDNotFound:
+                continue
+    kids -= PLACEHOLDER_KIDS
+    return kids.pop() if len(kids) == 1 else None
+
+
+def is_clear_init(init_data: bytes) -> bool:
+    """True when a complete init segment names no encrypted sample entry and no tenc."""
+    complete = any(kind == b"stsd" for kind, _, _ in walk(init_data))
+    return complete and not has_encrypted_entry(init_data) and not any(tenc in init_data for tenc in TENC)
+
+
 def hls_key_drm(key: Any, kid: UUID | None = None) -> Widevine | PlayReady | None:
     """The Widevine or PlayReady DRM of an EXT-X-KEY, or None for another KEYFORMAT.
 
@@ -128,8 +154,8 @@ def hls_key_drm(key: Any, kid: UUID | None = None) -> Widevine | PlayReady | Non
 def drm_stub(drm_type: str, kid_hexes: list[str]) -> Widevine | PlayReady:
     """A PlayReady (``drm_type`` ``playready``) or else Widevine DRM that names ``kid_hexes``, for content keys got without a PSSH.
 
-    The header is built here and holds the key ids and nothing a packager signed. A licence server that goes by
-    the key ids answers its challenge, so a service can also license through it; one that checks the header does not.
+    The header is built here: a PlayReady one holds the first key id, a Widevine one every key id, and nothing a
+    packager signed. A licence server that goes by the key ids answers its challenge; one that checks the header does not.
     """
     from unshackle.core.drm.playready import PlayReady
     from unshackle.core.drm.widevine import Widevine
@@ -184,6 +210,8 @@ class CencDrm:
     Exceptions: Any
     content_keys: dict[UUID, str]
     _kid: UUID | None
+    bridged = False
+    """A stub ``HLS.bridge_stub`` built for a FairPlay-only track: its challenge goes to the FairPlay bridge hook."""
 
     @classmethod
     def from_pssh_box(cls, box: Container, kid: UUID | None) -> Self:
@@ -209,7 +237,7 @@ class CencDrm:
         if track.descriptor == track.Descriptor.HLS:
             m3u_url = track.url
             assert isinstance(m3u_url, str)
-            master = m3u8.loads(utf8_text(session.get(m3u_url)), uri=m3u_url)
+            master = m3u8.loads(track.playlist_text(session), uri=m3u_url)
             boxes.extend(
                 Box.parse(base64.b64decode(key_data(key)))
                 for key in (master.session_keys or master.keys)

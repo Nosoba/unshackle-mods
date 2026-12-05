@@ -1,5 +1,6 @@
 """A per-key height cap on the server CDM hands licensing above it to the client's own device."""
 
+import atexit
 import json
 import logging
 from datetime import datetime
@@ -15,7 +16,7 @@ from tests.core.key_resolver import key_table, resolver
 from tests.remote.key_source import CAPPED, PR_DEVICE, MemoryKeySource, one_title, remote_session
 from tests.remote.sessions import launch_session, session_entry
 from unshackle.commands.dl import dl
-from unshackle.core import remote_channel
+from unshackle.core import remote_channel, remote_lifetime
 from unshackle.core.api import handlers, job_admission, key_policy, server_keys
 from unshackle.core.api.errors import APIError
 from unshackle.core.api.key_policy import KeyPolicy
@@ -128,8 +129,8 @@ def widevine_env(monkeypatch):
 
     monkeypatch.setattr(wv_pssh_mod, "PSSH", lambda b64: b64)
     monkeypatch.setattr(drm_mod, "Widevine", _FakeWidevine)
-    monkeypatch.setattr(handlers, "ensure_track_drm", lambda track, session=None, init_data=None: None)
-    monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None: None)
+    monkeypatch.setattr(handlers, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
+    monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "resolve_device_name", lambda *a, **k: "dev")
 
     def no_device(*a, **k):
@@ -190,7 +191,7 @@ def test_a_capped_track_moves_to_the_local_device():
     track = SimpleNamespace(id="vid", drm=[_WV()], drm_preference=None)
     svc = remote_session(SimpleNamespace(is_playready=False, security_level=1), CAPPED)
 
-    svc.resolve_server_keys(one_title(track))
+    svc.batch_keys(one_title(track))
 
     assert svc.client_licensed == {"vid"}
     assert track.drm_preference == "widevine"
@@ -205,7 +206,7 @@ def fails_at_the_track_licence(local_cdm, match):
     """The batch licence defers the refusal, so dl reads the local vaults before the track licence raises it."""
     track = capped_track()
     svc = remote_session(local_cdm, CAPPED)
-    svc.resolve_server_keys(one_title(track))
+    svc.batch_keys(one_title(track))
     assert svc.client_licensed == set()
     assert "vid" in svc.deferred_refusals
 
@@ -231,7 +232,7 @@ def test_a_server_vault_miss_without_the_local_drm_system_fails_at_once():
     svc = remote_session(PR_DEVICE, {"keys": {}, "capped_tracks": {"vid": {}}})
     svc.licensing = LicensingMode(Licensor.CLIENT_DEVICE, server_vault=True)
     with pytest.raises(click.ClickException, match="server vault") as ei:
-        svc.resolve_server_keys(one_title(track))
+        svc.batch_keys(one_title(track))
     assert "-q" not in ei.value.message
 
 
@@ -291,8 +292,8 @@ def playready_env(monkeypatch):
             return cls()
 
     monkeypatch.setattr(drm_mod, "PlayReady", _FakePlayReady)
-    monkeypatch.setattr(handlers, "ensure_track_drm", lambda track, session=None, init_data=None: None)
-    monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None: None)
+    monkeypatch.setattr(handlers, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
+    monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "resolve_device_name", lambda *a, **k: "dev")
 
     def no_device(*a, **k):
@@ -317,8 +318,8 @@ CAP_DETAILS = {"reason": "server_cdm_max_height", "max_height": 1080}
 
 
 def test_single_licence_refuses_a_capped_track_with_details(monkeypatch):
-    monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None: None)
-    monkeypatch.setattr(handlers, "ensure_track_drm", lambda track, session=None, init_data=None: None)
+    monkeypatch.setattr(server_keys, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
+    monkeypatch.setattr(handlers, "ensure_track_drm", lambda track, session=None, init_data=None, **_: None)
     monkeypatch.setattr(server_keys, "detect_cdm_type_for_service", lambda tag, cfg: "widevine")
     monkeypatch.setattr(server_keys, "resolve_device_name", lambda *a, **k: "dev")
     monkeypatch.setattr(server_keys, "check_vaults", lambda kids, name, **_: None)
@@ -364,6 +365,9 @@ def test_the_tracks_response_echoes_the_session_choice(monkeypatch):
 
     class StubService:
         session = SimpleNamespace(headers={}, cookies=[])
+
+        def fairplay_bridge(self):
+            return None
 
         def get_tracks(self, title):
             return Tracks()
@@ -469,16 +473,16 @@ def test_a_capped_answer_to_the_track_licence_moves_dl_to_the_local_device():
 def test_a_capped_hls_track_with_no_drm_yet_moves_to_the_local_device():
     track = SimpleNamespace(id="vid", drm=[], drm_preference=None)
     svc = remote_session(SimpleNamespace(is_playready=False, security_level=1), CAPPED)
-    svc.resolve_server_keys(one_title(track))
+    svc.batch_keys(one_title(track))
     assert svc.client_licensed == {"vid"}
     assert track.drm_preference == "widevine"
 
 
-def test_resolve_server_keys_forgets_the_last_titles_handovers():
+def test_batch_keys_forgets_the_last_titles_handovers():
     track = SimpleNamespace(id="vid", drm=[_WV()], drm_preference=None)
     svc = remote_session(SimpleNamespace(is_playready=False, security_level=1), {"keys": {}})
     svc.client_licensed = {"vid"}
-    svc.resolve_server_keys(one_title(track))
+    svc.batch_keys(one_title(track))
     assert svc.client_licensed == set()
 
 
@@ -531,7 +535,8 @@ def sent_create(server_cdm, cdm_name=None, local_cdm=WIDEVINE_CDM, cdm_entry=Fal
     svc.title_id = "t1"
     svc._server_accounts = {"global": True}
     svc._service_params = {}
-    svc._client_config = None
+    svc._client_config = {}
+    svc._client_preferences = {}
     svc.ctx.parent = SimpleNamespace(params={"no_proxy": True, "cdm_name": cdm_name})
     svc.client = SimpleNamespace(post=post)
     with pytest.raises(_SentCreate) as exc:
@@ -634,9 +639,9 @@ def created(answer, monkeypatch):
     svc, _ = sent_create(None, cdm_entry=True, cdm_map={"EXAMPLE1": "my_device"})
     svc._server_cdm_request = None
     svc.client = SimpleNamespace(post=lambda path, data: {"session_id": "sess", **answer})
-    svc.close = lambda: None
     channel = SimpleNamespace(keep_alive=lambda: None, drain_logs=lambda: None, in_flight=None)
     monkeypatch.setattr(remote_channel, "open_channel", lambda service: channel)
+    monkeypatch.setattr(remote_lifetime, "atexit", SimpleNamespace(register=id, unregister=atexit.unregister))
     svc.authenticate()
     return svc
 
@@ -758,7 +763,7 @@ def test_a_capped_track_moves_to_the_clients_device_for_its_drm_system():
     asked: list = []
     svc.ctx.obj.cdm_for = lambda system, quality: asked.append((system, quality)) or SimpleNamespace(is_playready=False)
 
-    svc.resolve_server_keys(one_title(track))
+    svc.batch_keys(one_title(track))
 
     assert asked == [("widevine", 2160)]
     assert svc.client_licensed == {"vid"}
@@ -771,7 +776,7 @@ def test_a_capped_track_keeps_the_refusal_when_the_client_has_no_device_for_its_
     svc = remote_session(PR_DEVICE, CAPPED)
     svc.ctx.obj.cdm_for = lambda system, quality: SimpleNamespace(is_playready=True)
 
-    svc.resolve_server_keys(one_title(track))
+    svc.batch_keys(one_title(track))
 
     assert svc.client_licensed == set()
     assert "vid" in svc.deferred_refusals

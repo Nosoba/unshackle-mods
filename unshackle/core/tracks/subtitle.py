@@ -247,6 +247,7 @@ class Subtitle(Track):
         download_processes: int = 1,
         on_segments: Callable[[Track, list[Any]], None] | None = None,
         sample_decrypter: Callable[[int], bytes | SampleDecrypter] | None = None,
+        fairplay_bridge: bool = False,
     ) -> None:
         super().download(
             session,
@@ -260,6 +261,7 @@ class Subtitle(Track):
             download_processes=download_processes,
             on_segments=on_segments,
             sample_decrypter=sample_decrypter,
+            fairplay_bridge=fairplay_bridge,
         )
         if not self.path:
             return
@@ -824,6 +826,7 @@ class Subtitle(Track):
 
     @staticmethod
     def parse(data: bytes, codec: Subtitle.Codec) -> pycaption.CaptionSet:
+        """Parse a subtitle, without the XML declaration of a TTML file, which makes bs4 warn when pycaption reads it."""
         if not isinstance(data, bytes):
             raise ValueError(f"Subtitle data must be parsed as bytes data, not {type(data).__name__}")
 
@@ -843,6 +846,7 @@ class Subtitle(Track):
                 caption_set = pycaption.CaptionSet(caption_lists)
             elif codec == Subtitle.Codec.TimedTextMarkupLang:
                 text = try_ensure_utf8(data).decode("utf8")
+                text = re.sub(r"(?i)^[^<]*<\?xml\s[^>]*>", "", text)
                 text = text.replace("tt:", "")
                 text = re.sub(
                     r"tts:(?:extent|origin|padding)=(\"[^\"]*\"|'[^']*')",

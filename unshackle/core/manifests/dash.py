@@ -9,7 +9,6 @@ import re
 import shutil
 from bisect import bisect_right
 from collections.abc import Callable, Collection
-from contextlib import suppress
 from copy import deepcopy
 from functools import cache, partial
 from pathlib import Path
@@ -29,19 +28,21 @@ from requests import Session
 from unshackle.core import binaries
 from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_ALL_DRM, DOWNLOAD_LICENCE_ONLY, AnyTrack
-from unshackle.core.downloaders.requests import parse_content_range, range_answers, request_range
+from unshackle.core.downloaders.ranges import Mode, range_answer
 from unshackle.core.drm import DRM_T, ClearKeyCENC, PlayReady, Widevine
-from unshackle.core.drm.cenc import COMMON_ID, PLACEHOLDER_KIDS, common_pssh_kids
-from unshackle.core.drm.segment_decrypt import SEGMENT_DRM_T, SegmentDecrypter, can_use
-from unshackle.core.drm.verify import walk
+from unshackle.core.drm.cenc import COMMON_ID, PLACEHOLDER_KIDS, PLAYREADY_ID, common_pssh_kids
+from unshackle.core.drm.segment_decrypt import SegmentPool, can_use, make_decrypter
+from unshackle.core.drm.verify import has_encrypted_entry, has_encrypted_sample_entry, walk
 from unshackle.core.manifests.segment_pipeline import (
     append_segment,
     check_merged,
     complete_track,
     fetch_segments,
     license_drm,
+    merge_downloaded,
 )
 from unshackle.core.manifests.trim import trim_overlaps
+from unshackle.core.remote_protocol import APIErrorCode, coded
 from unshackle.core.session import RnetSession, unrecorded
 from unshackle.core.tracks import Audio, DownloadContext, Subtitle, Tracks, Video
 from unshackle.core.tracks.segment_store import DownloadMode, SegmentStore
@@ -53,6 +54,8 @@ from unshackle.core.utils.redact import safe_display_url
 from unshackle.core.utils.webvtt import shift_webvtt, webvtt_block_offsets
 from unshackle.core.utils.xml import load_xml
 
+PLAYREADY_URNS = (f"urn:uuid:{PLAYREADY_ID}", "urn:microsoft:playready")
+LICENSABLE_URNS = {WidevineCdm.urn, *PLAYREADY_URNS, ClearKeyCENC.urn, f"urn:uuid:{COMMON_ID}"}
 DOLBY_CHANNEL_SCHEMES = (
     "tag:dolby.com,2014:dash:audio_channel_configuration:2011",
     "urn:dolby:dash:audio_channel_configuration:2011",
@@ -412,6 +415,7 @@ class DASH:
                             joc=self.get_ddp_complexity_index(adaptation_set, rep),
                             descriptive=self.is_descriptive(adaptation_set),
                             duration=period_duration_sec,
+                            sample_rate=self.get_sample_rate(get("audioSamplingRate")),
                         )
                     elif content_type == "text":
                         track_type = Subtitle
@@ -666,6 +670,9 @@ class DASH:
             track.drm = [clearkey]
 
         drm = track.get_drm_for_cdm(cdm)
+        unlicensable = not drm and not ctx.sample_decrypter
+        if unlicensable and init_data and has_encrypted_entry(init_data):
+            raise DASH.unsupported_systems(protections)
         license_drm(track, drm, ctx, track_kid, probe=lambda: track.get_key_id(url=segments[0][0], session=session))
 
         if DOWNLOAD_LICENCE_ONLY.is_set():
@@ -696,9 +703,9 @@ class DASH:
         known = timed and len(period_starts) > 1
         rebase_vtt = known and is_text_subtitle and track.codec == Subtitle.Codec.WebVTT
 
-        decrypter: SegmentDecrypter | None = None
+        decrypter: SegmentPool | None = None
         if use_segment_decrypt and init_data:
-            decrypter = SegmentDecrypter(cast(SEGMENT_DRM_T, drm), init_data, save_dir.parent, ctx.max_workers)
+            decrypter = make_decrypter(drm, init_data, save_dir.parent, ctx.max_workers)
 
         rebase: PeriodRebase | None = None
         timescale = mdhd_timescale(init_data) if known and init_data and not is_text_subtitle else None
@@ -767,77 +774,17 @@ class DASH:
             store.merging()
             check_merged(merger, len(segments), track, ctx, "DASH")
         else:
-            if not save_dir.exists():
-                error_msg = f"Output directory does not exist: {save_dir}"
-                log_event(
-                    "manifest_dash_download_output_missing",
-                    level="ERROR",
-                    message=error_msg,
-                    context={
-                        "track_id": getattr(track, "id", None),
-                        "track_type": track.__class__.__name__,
-                        "save_dir": str(save_dir),
-                        "save_path": str(save_path),
-                        "downloader": "requests",
-                    },
-                )
-                raise FileNotFoundError(error_msg)
 
-            store.merging()
-
-            segments_to_merge = [x for x in sorted(save_dir.iterdir()) if x.is_file()]
-
-            log_event(
-                "manifest_dash_download_complete",
-                level="DEBUG",
-                message="DASH download complete, preparing to merge",
-                context={
-                    "track_id": getattr(track, "id", None),
-                    "track_type": track.__class__.__name__,
-                    "save_dir": str(save_dir),
-                    "save_dir_exists": save_dir.exists(),
-                    "segments_found": len(segments_to_merge),
-                    "segment_files": [f.name for f in segments_to_merge[:10]],
-                    "downloader": "requests",
-                },
-            )
-
-            if not segments_to_merge:
-                error_msg = f"No segment files found in output directory: {save_dir}"
-                all_contents = list(save_dir.iterdir()) if save_dir.exists() else []
-                log_event(
-                    "manifest_dash_download_no_segments",
-                    level="ERROR",
-                    message=error_msg,
-                    context={
-                        "track_id": getattr(track, "id", None),
-                        "track_type": track.__class__.__name__,
-                        "save_dir": str(save_dir),
-                        "directory_contents": [str(p) for p in all_contents],
-                        "downloader": "requests",
-                    },
-                )
-                raise FileNotFoundError(error_msg)
-
-            if rebase_vtt:
+            def rebase_periods(segment_files: list[Path]) -> None:
                 firsts = sorted(period_starts)
                 groups: list[list[Path]] = [[] for _ in firsts]
-                for segment_file in segments_to_merge:
+                for segment_file in segment_files:
                     groups[bisect_right(firsts, int(segment_file.stem)) - 1].append(segment_file)
                 last_start, last_duration, _ = period_starts[firsts[-1]]
                 bounds = [*(period_starts[i][0] for i in firsts), last_start + last_duration]
                 rebase_webvtt_files(groups, [round(t * 1000) for t in bounds])
 
-            with open(save_path, "wb") as f:
-                if init_data:
-                    f.write(init_data)
-                if len(segments_to_merge) > 1:
-                    progress(downloaded="Merging", completed=0, total=len(segments_to_merge))
-                for segment_file in segments_to_merge:
-                    append(f, segment_file)
-                    with suppress(OSError):
-                        segment_file.unlink()
-                    progress(advance=1)
+            merge_downloaded(track, ctx, "DASH", store, init_data, append, rebase_periods if rebase_vtt else None)
 
         if rebase and rebase.joins and isinstance(track, Audio):
             try:
@@ -846,7 +793,20 @@ class DASH:
             except Exception as e:
                 log.warning(f"Could not trim the audio overlaps of {save_path.name}: {e}")
 
+        if unlicensable and not init_data and has_encrypted_sample_entry(save_path):
+            save_path.unlink()
+            raise DASH.unsupported_systems(protections)
+
         complete_track(track, ctx, drm, decrypt=not decrypter)
+
+    @staticmethod
+    def unsupported_systems(protections: list[Element]) -> NotImplementedError:
+        """The error for an encrypted track with no DRM system that unshackle can license."""
+        systems = ", ".join(dict.fromkeys(filter(None, (p.get("schemeIdUri") for p in protections))))
+        return coded(
+            NotImplementedError(f"None of the key systems are supported: {systems or 'no ContentProtection'}"),
+            APIErrorCode.DRM_ERROR,
+        )
 
     @staticmethod
     def find_segment_element(name: str, adaptation_set: Element, representation: Element) -> Element | None:
@@ -1244,19 +1204,20 @@ class DASH:
             init_url = urljoin(rep_base_url, init_attrs.get("sourceURL") or "")
             same_file = init_url == rep_base_url
             init_range_header = {"Range": f"bytes={init_range}"} if init_range else None
-            slice_range = request_range(init_range_header) if init_range_header else None
             if (same_file and init_range) or (not same_file and probe_kid):
                 res = unrecorded(session, "get", init_url, headers=init_range_header, stream=True)
                 res.raise_for_status()
-                content_range = parse_content_range(res.headers.get("Content-Range"))
-                if init_range_header and not (
-                    res.status_code == 206 and slice_range and range_answers(content_range, slice_range)
-                ):
-                    res.close()
-                    raise click.ClickException(
-                        f"Init range {init_range} of {safe_display_url(init_url)} got {res.status_code} "
-                        f"with Content-Range {res.headers.get('Content-Range')!r}"
-                    )
+                content_range = None
+                if init_range_header:
+                    content_range = range_answer(
+                        Mode.ITEM, init_range_header, res.status_code, res.headers.get("Content-Range")
+                    ).content_range
+                    if content_range is None:
+                        res.close()
+                        raise click.ClickException(
+                            f"Init range {init_range} of {safe_display_url(init_url)} got {res.status_code} "
+                            f"with Content-Range {res.headers.get('Content-Range')!r}"
+                        )
                 init_data = res.content
                 if probe_kid:
                     track_kid = track.get_key_id(init_data)
@@ -1494,6 +1455,12 @@ class DASH:
         )
 
     @staticmethod
+    def get_sample_rate(value: str | None) -> int | None:
+        """The audioSamplingRate in Hz; of a "min max" pair (ISO/IEC 23009-1) the max."""
+        rate = (value or "").split()
+        return int(rate[-1]) if rate and rate[-1].isdecimal() else None
+
+    @staticmethod
     def get_audio_channels(adaptation_set: Element, representation: Element | None) -> float | str | None:
         """
         Channel layout from the first AudioChannelConfiguration whose scheme is known, decoded by that scheme.
@@ -1516,7 +1483,13 @@ class DASH:
 
     @staticmethod
     def get_ddp_complexity_index(adaptation_set: Element, representation: Element | None) -> int | None:
-        """Get the DD+ Complexity Index (if any) from the AdaptationSet or Representation."""
+        """
+        Get the DD+ Complexity Index (if any) from the AdaptationSet or Representation.
+
+        An MPD has no Atmos signal for AC-4: ETSI TS 103 190-2 E.13 and G.3.1 give no Atmos meaning to the codecs
+        string or virtualized_content, and the Dolby AC-4 DASH spec (Online Delivery Kit 1.5) allows immersive
+        stereo for any audio.
+        """
         return next(
             (
                 int(x.get("value"))
@@ -1562,7 +1535,7 @@ class DASH:
 
                 drm.append(Widevine(pssh=pssh, kid=kid))
 
-            elif urn in ("urn:uuid:9a04f079-9840-4286-ab92-e65be0885f95", "urn:microsoft:playready"):
+            elif urn in PLAYREADY_URNS:
                 pr_pssh_b64 = (
                     protection.findtext("pssh")
                     or protection.findtext("{urn:mpeg:cenc:2013}pssh")
@@ -1592,6 +1565,16 @@ class DASH:
                     drm.append(clearkey)
 
         return drm
+
+    @staticmethod
+    def only_unsupported_systems(protections: list[Element]) -> bool:
+        """Whether `protections` name a DRM system, and none that unshackle can license.
+
+        A PSSH in the init segment can still give a Widevine or PlayReady DRM.
+        """
+        systems = {(p.get("schemeIdUri") or "").lower() for p in protections}
+        systems = {urn for urn in systems if urn.startswith("urn:uuid:") or urn in LICENSABLE_URNS}
+        return bool(systems) and not systems & LICENSABLE_URNS
 
     @staticmethod
     def default_kid(protection: Element) -> UUID | None:

@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import json
+from functools import partial
 from types import SimpleNamespace
 
 import click
 import pytest
 import responses
 
-from tests.remote.sessions import session_entry
+from tests.remote.sessions import hold_session, session_entry
 from unshackle.core.api import handlers
 from unshackle.core.remote_service import RemoteClient, RemoteService
+from unshackle.core.tracks.track import Track
 
 pytestmark = pytest.mark.unit
 
@@ -43,7 +45,10 @@ def make_session(monkeypatch, track):
 
 
 async def test_handler_returns_unwanted_absolute_uris(monkeypatch):
-    track = SimpleNamespace(url=BASE, OnSegmentFilter=lambda segment: "ad" in segment.uri)
+    track = SimpleNamespace(
+        id="t1", url=BASE, OnSegmentFilter=lambda segment: "ad" in segment.uri, held_playlist=lambda: None
+    )
+    track.playlist_text = partial(Track.playlist_text, track)
     make_session(monkeypatch, track)
 
     response = await handlers.session_segment_filter_handler({"track_id": "t1"}, "s1")
@@ -64,7 +69,7 @@ def make_service(unwanted, status=200, error=None):
     service._track_alias = {}
     service._title_alias = {}
     service.client = RemoteClient(server_url="http://srv:8786", api_key="k")
-    service._session_id = "s1"
+    hold_session(service, "s1")
     service._segment_filters = {}
     responses.add(
         responses.POST,

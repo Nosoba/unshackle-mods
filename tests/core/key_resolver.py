@@ -97,6 +97,7 @@ def stand_in_service() -> SimpleNamespace:
         get_playready_license=lambda **_: None,
         get_widevine_service_certificate=lambda **_: None,
         get_clearkey_license=lambda **_: None,
+        fairplay_bridge=lambda: None,
         session=None,
     )
 
@@ -119,6 +120,11 @@ def resolver(
         cdm_for=cdm_for or (lambda system, quality=None: cdm_type_stub(system)),
     )
     return ContentKeyResolver(vaults_of() if vaults is None else vaults, cdms, stand_in_service(), tag, **flags)
+
+
+def install_batch(source: Any, title: Any) -> None:
+    """Put the key batch of ``source`` for ``title`` on its tracks, as ``take_server_keys`` does first."""
+    resolver().install_keys(source.batch_keys(title), title)
 
 
 def key_table() -> Table:

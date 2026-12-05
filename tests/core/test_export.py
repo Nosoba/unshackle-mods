@@ -18,11 +18,12 @@ from uuid import UUID
 import click
 import pytest
 
+from tests.core.key_resolver import install_batch
 from unshackle.core.drm.clearkey import ClearKey
 from unshackle.core.drm.clearkey_cenc import ClearKeyCENC
 from unshackle.core.export_writer import ExportWriter
 from unshackle.core.import_service import ImportService
-from unshackle.core.titles import Movie
+from unshackle.core.titles import Album, Movie, Song
 from unshackle.core.tracks import Audio, Chapter, Subtitle, Video
 from unshackle.core.wire import drm_from_dict
 
@@ -159,7 +160,7 @@ def test_post_download_write_keeps_licensed_keys(tmp_path: Path) -> None:
 
 def test_drm_free_export_roundtrips_through_import_service(tmp_path: Path) -> None:
     """A DRM-free export must rebuild via ImportService: titles, tracks (no DRM),
-    empty key pool (resolve_server_keys no-op) and chapters."""
+    empty key pool (batch_keys answers nothing) and chapters."""
     writer = make_writer(tmp_path)
     title = make_title()
     title.tracks.chapters.add(Chapter("00:00:10.000", "Intro"))
@@ -182,7 +183,7 @@ def test_drm_free_export_roundtrips_through_import_service(tmp_path: Path) -> No
 
     assert svc.key_pool() == {}
     movie.tracks = tracks
-    svc.resolve_server_keys(movie)
+    install_batch(svc, movie)
     assert all(not t.drm for t in movie.tracks)
 
     # Chapters.add auto-inserts a nameless 00:00:00 baseline chapter; it round-trips too.
@@ -504,6 +505,20 @@ def test_a_3d_video_stays_3d_through_export_and_import(tmp_path: Path) -> None:
     assert svc.get_tracks(movie).videos[0].stereo
 
 
+def test_atmos_without_a_joc_count_stays_atmos_through_export_and_import(tmp_path: Path) -> None:
+    writer = make_writer(tmp_path)
+    title = make_title()
+    title.tracks.audio[0].joc = 0
+    title.tracks.audio[0].extra = {"atmos": True}
+    for track in [*title.tracks.videos, *title.tracks.audio]:
+        writer.record(title, track)
+    export = written(writer)
+    assert [row.get("atmos") for row in entry(export)["tracks"] if row["type"] == "audio"] == [True]
+    svc = ImportService(import_ctx(), "EXAMPLE", "movie-1", str(export))
+    movie = next(iter(svc.get_titles()))
+    assert svc.get_tracks(movie).audio[0].atmos
+
+
 class ProviderService:
     ANIME = True
     METADATA_PROVIDER = "tmdb"
@@ -556,3 +571,18 @@ def test_a_title_with_no_record_logs_that_nothing_was_exported(
         writer.log_title(second)
 
     assert caplog.messages == ["Exported nothing for 'Example Movie' (2024)"]
+
+
+def test_a_song_stays_a_song_of_an_album_through_export_and_import(tmp_path: Path) -> None:
+    writer = make_writer(tmp_path)
+    title = Song(
+        id_="song-1", service=StubService, name="Example Song", artist="Example Artist", album="Example Album", track=4
+    )
+    title.tracks.add(make_title().tracks.audio[0])
+    writer.record(title, title.tracks.audio[0])
+
+    titles = ImportService(import_ctx(), "EXAMPLE", "song-1", str(written(writer))).get_titles()
+    assert isinstance(titles, Album)
+    assert [(type(t).__name__, t.artist, t.album, t.track) for t in titles] == [
+        ("Song", "Example Artist", "Example Album", 4)
+    ]

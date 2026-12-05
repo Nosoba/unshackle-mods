@@ -102,7 +102,10 @@ class ExportWriter:
                         own.append(d)
                     system = str(d.get("system", "")).lower().replace("cenc", "")
                     pssh = str(d.get("pssh_b64") or "")
-                    if system and all(x.pssh != pssh or x.system != system for x in entry.drm):
+                    # the shared format names these systems only; a plugin DRM stays under x-unshackle
+                    if system in ("widevine", "playready", "clearkey") and all(
+                        x.pssh != pssh or x.system != system for x in entry.drm
+                    ):
                         entry.drm.append(mediaexport.Drm(system, pssh))
                 content_keys = getattr(drm, "content_keys", None) or {}
                 pool = doc.key_pool()
@@ -237,7 +240,7 @@ class ExportWriter:
                 if t.stereo:
                     row["stereo"] = True
             elif isinstance(t, Audio):
-                row.update(channels=str(t.channels) if t.channels else "", atmos=bool(t.joc), descriptive=t.descriptive)
+                row.update(channels=str(t.channels) if t.channels else "", atmos=t.atmos, descriptive=t.descriptive)
             elif isinstance(t, Subtitle):
                 row.update(sdh=t.sdh, forced=t.forced, cc=t.cc)
             if t.descriptor == Video.Descriptor.URL:

@@ -5,11 +5,14 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from unshackle.core.drm import WHOLE_FILE_DRM
+import m3u8
+
+from unshackle.core.drm import own_cipher
 from unshackle.core.drm.playready import PlayReady
 from unshackle.core.drm.widevine import Widevine
-from unshackle.core.manifests import DASH, ISM
+from unshackle.core.manifests import DASH, HLS, ISM
 from unshackle.core.tracks import Track
+from unshackle.core.utils import run_proxy
 
 log = logging.getLogger(__name__)
 
@@ -31,7 +34,7 @@ def track_pssh(track: Any, drm_type: str, drm: Any = None) -> str | None:
 def fetch_init_segment(track: Any, session: Any = None) -> bytes | None:
     """The init segment of a DASH track, or the head of a one-file track with DRM; None otherwise, or when the fetch fails.
 
-    A track whose DRM is all whole-file ciphers has no KID to read, so its head is not fetched.
+    A track whose DRM is all ciphers that are not CENC has no KID to read, so its head is not fetched.
     """
     session = getattr(track, "session", None) or session
     if session is None:
@@ -40,11 +43,7 @@ def fetch_init_segment(track: Any, session: Any = None) -> bytes | None:
     dash = (getattr(track, "data", None) or {}).get("dash") or {}
     if not all(dash.get(k) is not None for k in ("period", "adaptation_set", "representation", "manifest")):
         drm = getattr(track, "drm", None)
-        if (
-            getattr(track, "descriptor", None) is not Track.Descriptor.URL
-            or not drm
-            or all(isinstance(d, WHOLE_FILE_DRM) for d in drm)
-        ):
+        if getattr(track, "descriptor", None) is not Track.Descriptor.URL or not drm or all(own_cipher(d) for d in drm):
             return None
         try:
             return track.get_init_segment(session=session)
@@ -87,10 +86,32 @@ def drm_from_init_segment(track: Any, session: Any = None, init_data: bytes | No
     return drms
 
 
-def ensure_track_drm(track: Any, session: Any = None, init_data: bytes | None = None) -> None:
+def fairplay_only(track: Any, session: Any = None) -> bool:
+    """Whether a track with no DRM object is encrypted only for DRM systems that unshackle cannot license.
+
+    DASH reads its ContentProtection and then its init segment, HLS its media playlist. A playlist that cannot be
+    read counts as false, so the download reports it.
+    """
+    dash = track.data.get("dash") or {}
+    if dash.get("adaptation_set") is not None:
+        protections = DASH.find_elements("ContentProtection", dash["adaptation_set"], dash.get("representation"), True)
+        return DASH.only_unsupported_systems(protections) and not drm_from_init_segment(track, session)
+    if track.descriptor is not Track.Descriptor.HLS:
+        return False
+    try:
+        track.ensure_url()
+        playlist = m3u8.loads(track.playlist_text(track.session or session or run_proxy.fallback_session()), track.url)
+    except Exception as e:
+        log.debug(f"Could not read the playlist of {track.id} for its key tags: {e!r}")
+        return False
+    return HLS.only_unsupported_keys(playlist)
+
+
+def ensure_track_drm(track: Any, session: Any = None, init_data: bytes | None = None, bridge: bool = False) -> None:
     """Fill ``track.drm`` from the manifest when the track has none; a failure leaves it empty and never raises.
 
     Reads DASH ContentProtection and then the init segment, the HLS playlist keys, or the ISM ProtectionHeader.
+    With ``bridge`` (the service has a FairPlay bridge hook) a FairPlay-only HLS track gets the bridged stubs.
     """
     if track.drm:
         return
@@ -109,7 +130,7 @@ def ensure_track_drm(track: Any, session: Any = None, init_data: bytes | None = 
 
     if (track.data.get("hls") or getattr(track, "descriptor", None) is Track.Descriptor.HLS) and track.url:
         try:
-            if track.load_drm_from_playlist(session):
+            if track.load_drm_from_playlist(session, bridge=bridge):
                 return
         except Exception as e:
             log.debug(f"HLS DRM prefetch failed for {track.id}: {e!r}")

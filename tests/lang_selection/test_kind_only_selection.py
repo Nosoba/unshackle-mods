@@ -23,6 +23,7 @@ from unshackle.core.dl_options import DEFAULT_DOWNLOAD_PARAMS
 from unshackle.core.title_source import TitleSource
 from unshackle.core.titles import Episode, Series
 from unshackle.core.tracks import Audio, Subtitle, Tracks, Video
+from unshackle.core.vaults import Vaults
 
 
 class Selected(BaseException):
@@ -37,6 +38,8 @@ class Selected(BaseException):
 
 
 class Harness(dl):
+    vaults = Vaults()
+
     def __getattr__(self, name: str) -> None:
         # every optional dl attribute (tmdb ids, cdm, vaults, ...) reads as unset
         return None
@@ -101,6 +104,7 @@ def run(
     service: FakeService | None = None,
     to_end: bool = False,
     download: Any = None,
+    log_level: int = logging.WARNING,
     **flags: Any,
 ) -> Any:
     """Return the Selected ids, the exit code, or None for a run that completes; to_end runs past selection.
@@ -126,7 +130,7 @@ def run(
             kwargs[name] = None if param.default is inspect.Parameter.empty else param.default
     kwargs.update(quality=[], vcodec=[], acodec=[], range_=[], wanted=[], cdm_only=None, downloads=1)
     kwargs.update(flags)
-    caplog.set_level(logging.WARNING, logger="test_kind_only")
+    caplog.set_level(log_level, logger="test_kind_only")
     service = service or FakeService(episodes)
     try:
         cmd.result(service, **kwargs)

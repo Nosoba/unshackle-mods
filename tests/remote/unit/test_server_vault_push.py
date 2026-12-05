@@ -17,8 +17,8 @@ import pytest
 from pywidevine.pssh import PSSH
 
 from tests.core.key_resolver import key_table, resolver
-from tests.remote.key_source import remote_keys
-from tests.remote.sessions import session_entry
+from tests.remote.key_source import one_title, remote_keys, remote_session
+from tests.remote.sessions import hold_session, session_entry
 from unshackle.core import remote_channel
 from unshackle.core.api import handlers, server_keys
 from unshackle.core.cdm.detect import cdm_type_stub
@@ -51,7 +51,7 @@ class Remote(SQLite):
 
 def client(posts: list) -> RemoteService:
     svc = remote_keys(server_cdm=False)
-    svc._session_id = "sess"
+    hold_session(svc, "sess")
     svc._track_alias = {"v1": "v9"}
     svc.client = SimpleNamespace(
         send=lambda method, endpoint, timeout, background, json: posts.append((method, endpoint, background, json))
@@ -62,7 +62,7 @@ def client(posts: list) -> RemoteService:
 def test_the_server_vault_posts_only_the_pairs_the_server_did_not_serve() -> None:
     posts: list = []
     svc = client(posts)
-    svc.note_vault_keys({SERVED.hex: KEY}, set())
+    svc.served_keys.add((SERVED, KEY))
 
     assert svc.server_vault.add_keys("EXAMPLE", {LICENSED: KEY, SERVED: KEY}, SimpleNamespace(id="v1")) == 0
     svc.server_vault.add_keys("EXAMPLE", {SERVED: KEY}, SimpleNamespace(id="v1"))
@@ -81,7 +81,9 @@ def test_a_pair_the_server_accepted_is_not_posted_again() -> None:
     assert [post["keys"] for post in posts] == [{LICENSED.hex: KEY}, {VAULTED.hex: KEY}]
 
 
-def test_every_key_of_a_licence_goes_to_the_server_vault_without_a_decrypt(monkeypatch) -> None:
+@pytest.mark.parametrize("bridged", [False, True], ids=["licence", "bridged-licence"])
+def test_every_key_of_a_licence_goes_to_the_server_vault_without_a_decrypt(monkeypatch, bridged: bool) -> None:
+    """A bridged licence key waits for the decode check in ``decrypt_verified``."""
     licensed = {LICENSED: KEY, LATE: OTHER_KEY}
     monkeypatch.setattr(Widevine, "get_content_keys", lambda self, **_: setattr(self, "content_keys", dict(licensed)))
     pushed: list = []
@@ -89,12 +91,13 @@ def test_every_key_of_a_licence_goes_to_the_server_vault_without_a_decrypt(monke
     source.server_vault = SimpleNamespace(add_keys=lambda service, keys, track: pushed.append((keys, track)))
     keys = resolver(tag="EXAMPLE", source=source)
     drm = Widevine(pssh=PSSH.new(system_id=PSSH.SystemId.Widevine, key_ids=[LICENSED]))
+    drm.bridged = bridged
     track = SimpleNamespace(id="v1", drm=[drm])
 
     keys.licence_for(track, None, key_table())(drm, track_kid=LICENSED)
     keys.wait_vault_writes()
 
-    assert pushed == [(licensed, track)]
+    assert pushed == ([] if bridged else [(licensed, track)])
 
 
 def test_a_failed_post_is_dropped_and_logs_nothing(caplog: pytest.LogCaptureFixture) -> None:
@@ -111,9 +114,14 @@ def test_a_failed_post_is_dropped_and_logs_nothing(caplog: pytest.LogCaptureFixt
 
 
 def test_every_served_pair_is_remembered_whatever_its_source() -> None:
-    svc = remote_keys()
-    svc.note_vault_keys({VAULTED.hex: KEY, SERVED.hex: OTHER_KEY}, {VAULTED.hex})
+    svc = remote_session(
+        None, {"keys": {"vid": {VAULTED.hex: KEY, SERVED.hex: OTHER_KEY}}, "vault_keys": [VAULTED.hex]}
+    )
+
+    batch = svc.batch_keys(one_title(SimpleNamespace(id="vid", drm=None)))
+
     assert svc.served_keys == {(VAULTED, KEY), (SERVED, OTHER_KEY)}
+    assert batch.tracks["vid"].vault_kids == {VAULTED}
 
 
 def decrypt(
@@ -124,6 +132,9 @@ def decrypt(
     track: Any = "track",
     flagged: dict | None = None,
     licence: Any = None,
+    bridged: bool = False,
+    decrypting: bool = True,
+    unnamed: dict | None = None,
 ) -> list:
     """Decrypt a track that holds a licence key, a vault key and a null key; return what reached the server vault."""
     monkeypatch.setattr(key_resolution.binaries, "FFMPEG", ffmpeg)
@@ -143,21 +154,34 @@ def decrypt(
         vaults.flag_bad_key(kid, key)
     path = tmp_path / "video.mp4"
     path.write_bytes(b"cipher")
-    content_keys = {LICENSED: KEY, VAULTED: OTHER_KEY, NULL: "0" * 32, **(flagged or {})}
-    drm = SimpleNamespace(content_keys=content_keys, decrypt=lambda path: None)
+    named = {LICENSED: KEY, VAULTED: OTHER_KEY, NULL: "0" * 32, **(flagged or {})}
+    content_keys = {**named, **(unnamed or {})}
+    drm = SimpleNamespace(content_keys=content_keys, kids=list(named), bridged=bridged, decrypt=lambda path: None)
     try:
-        keys.decrypt_verified(drm, path, licence, LICENSED, track=track)
+        keys.decrypt_verified(drm, path, licence, LICENSED, decrypting, track=track)
     finally:
         keys.wait_vault_writes()
     return pushed
 
 
-def test_a_passed_decode_sends_the_licence_keys_and_the_checked_vault_keys(tmp_path, monkeypatch) -> None:
-    assert decrypt(tmp_path, monkeypatch, "ffmpeg") == [({LICENSED: KEY, VAULTED: OTHER_KEY}, "track")]
+@pytest.mark.parametrize("bridged", [False, True], ids=["licence", "bridged-licence"])
+def test_a_passed_decode_sends_the_licence_keys_and_the_checked_vault_keys(tmp_path, monkeypatch, bridged) -> None:
+    pushed = decrypt(tmp_path, monkeypatch, "ffmpeg", bridged=bridged)
+    assert pushed == [({LICENSED: KEY, VAULTED: OTHER_KEY}, "track")]
 
 
-def test_without_ffmpeg_a_vault_key_is_not_sent(tmp_path, monkeypatch) -> None:
-    assert decrypt(tmp_path, monkeypatch, None) == [({LICENSED: KEY}, "track")]
+@pytest.mark.parametrize("decrypting", [True, False], ids=["decrypt", "decrypted-in-place"])
+@pytest.mark.parametrize("bridged", [False, True], ids=["licence", "bridged-licence"])
+def test_without_ffmpeg_no_vault_key_and_no_bridged_licence_key_is_sent(
+    tmp_path, monkeypatch, bridged, decrypting
+) -> None:
+    pushed = decrypt(tmp_path, monkeypatch, None, bridged=bridged, decrypting=decrypting)
+    assert pushed == ([] if bridged else [({LICENSED: KEY}, "track")])
+
+
+def test_a_bridged_licence_key_the_check_did_not_decode_is_not_sent(tmp_path, monkeypatch) -> None:
+    pushed = decrypt(tmp_path, monkeypatch, "ffmpeg", bridged=True, unnamed={UNNAMED: KEY})
+    assert pushed == [({LICENSED: KEY, VAULTED: OTHER_KEY}, "track")]
 
 
 def test_a_failed_decode_sends_nothing(tmp_path, monkeypatch) -> None:
@@ -198,7 +222,7 @@ def server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
     async def validated(session_id: str, request: Any) -> Any:
         return entry
 
-    def ensure(track: Any, session: Any = None, init_data: Any = None) -> None:
+    def ensure(track: Any, session: Any = None, init_data: Any = None, bridge: bool = False) -> None:
         ensured.append(track.id)
         track.drm = [SimpleNamespace(kids=[LATE])]
 
@@ -303,7 +327,7 @@ def test_cdm_only_declines_the_server_cdm_and_its_vault(monkeypatch, tmp_path) -
         svc.authenticate()
         assert svc.posts[0]["server_cdm"] is False
         assert (svc.key_arrival, svc.licensing.vault_first) == (KeyArrival.CALLBACK, False)
-        svc.resolve_server_keys(SimpleNamespace(tracks=SimpleNamespace(videos=["v"], audio=[])))
+        svc.batch_keys(SimpleNamespace(tracks=SimpleNamespace(videos=["v"], audio=[])))
         assert len(svc.posts) == 1
     finally:
         svc.close()

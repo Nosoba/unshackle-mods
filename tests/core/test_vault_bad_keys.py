@@ -9,6 +9,7 @@ import pytest
 from tests.core.key_resolver import MemoryVault, key_table, resolver, vaults_of
 from unshackle.core.drm import key_resolution
 from unshackle.core.drm.key_resolution import ContentKeyResolver
+from unshackle.core.title_source import HeldKeys, KeyBatch
 from unshackle.core.vault import RateLimited, vault_session
 from unshackle.core.vaults import Vaults
 from unshackle.vaults.API import API, Exceptions
@@ -19,6 +20,7 @@ KID = UUID("11111111-2222-3333-4444-555555555555")
 SIBLING = UUID("99999999-2222-3333-4444-555555555555")
 BAD = "aa" * 16
 GOOD = "bb" * 16
+CONFIRMED = ("download", logging.WARNING, f"Licence returned the same content key for KID {KID.hex}, keeping it")
 
 
 class Remote(SQLite):
@@ -96,8 +98,8 @@ class BatchDRM(SimpleNamespace):
 
 
 SERVER = SimpleNamespace(
-    resolve_server_keys=lambda title: [d.content_keys.update(d.batch) for t in title.tracks for d in t.drm],
-    vault_source=lambda kid, key: None,
+    batch_keys=lambda title: KeyBatch({t.id: HeldKeys(t.drm[0].batch, own_drm=True) for t in title.tracks}),
+    server_vault=None,
 )
 
 
@@ -105,7 +107,8 @@ def batch_title(*batches: dict[UUID, str], kids: list[UUID] | None = None) -> Si
     """A title with one track per batch, whose DRM names ``kids`` (every KID of its batch by default)."""
     return SimpleNamespace(
         tracks=[
-            SimpleNamespace(drm=[BatchDRM(kids=kids or list(keys), content_keys={}, batch=keys)]) for keys in batches
+            SimpleNamespace(id=str(i), drm=[BatchDRM(kids=kids or list(keys), content_keys={}, batch=keys)])
+            for i, keys in enumerate(batches)
         ]
     )
 
@@ -291,9 +294,9 @@ def test_retry_takes_the_next_parallel_answer_without_a_new_request(tmp_path: Pa
 
 @pytest.mark.parametrize("replace", [False, True])
 def test_cdm_returning_the_flagged_key_clears_the_flag(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replace: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, replace: bool
 ) -> None:
-    """A decode failure on a key the CDM then confirms is a false positive: unflag, keep the file."""
+    """A decode failure on a key the CDM then confirms is a false positive: unflag, keep the file, warn once."""
     local = SQLite("local", tmp_path / "local.db")
     poisoned = Remote("poisoned", tmp_path / "poisoned.db")
     poisoned.add_key("SVC", KID, BAD)
@@ -312,14 +315,53 @@ def test_cdm_returning_the_flagged_key_clears_the_flag(
         else:
             drm.content_keys[KID] = BAD  # the CDM answers with the same key
 
-    keys.decrypt_verified(drm, path, licence, KID)
-    keys.wait_vault_writes()
+    with caplog.at_level(logging.WARNING):
+        keys.decrypt_verified(drm, path, licence, KID)
+        keys.wait_vault_writes()
     assert path.read_bytes() == b"plain:" + BAD.encode()
     assert not local.is_bad_key(KID, BAD)
     assert local.get_key(KID, "SVC") == BAD
+    assert caplog.record_tuples == [
+        ("download", logging.WARNING, f"{BAD} from poisoned was bad, trying other vaults"),
+        ("unshackle.core.vaults", logging.WARNING, f"{BAD} from poisoned is flagged bad, skipping"),
+        CONFIRMED,
+    ]
 
 
-def test_a_replacement_key_in_a_new_dict_is_checked_and_stored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_two_tracks_that_relicense_one_kid_warn_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A second track that relicenses the flagged pair while the first one waits for its licence."""
+    local = SQLite("local", tmp_path / "local.db")
+    poisoned = Remote("poisoned", tmp_path / "poisoned.db")
+    poisoned.add_key("SVC", KID, BAD)
+    vaults = Vaults("SVC")
+    vaults.vaults = [local, poisoned]
+    keys = make_resolver(monkeypatch, vaults)
+    monkeypatch.setattr(
+        key_resolution, "ffmpeg_decodes", lambda path, start=None, seconds=3, video=None: path.name != "video.mp4"
+    )
+    video, audio = tmp_path / "video.mp4", tmp_path / "audio.mp4"
+    video.write_bytes(b"cipher")
+    audio.write_bytes(b"cipher")
+    drm_a, drm_b = FakeDRM({KID: vaults.get_key(KID)[0]}), FakeDRM({KID: vaults.get_key(KID)[0]})
+
+    def licence_b(drm: FakeDRM, track_kid: UUID) -> None:
+        drm.content_keys[KID] = BAD
+
+    def licence_a(drm: FakeDRM, track_kid: UUID) -> None:
+        keys.decrypt_verified(drm_b, audio, licence_b, KID)
+        drm.content_keys[KID] = BAD
+
+    with caplog.at_level(logging.WARNING):
+        keys.decrypt_verified(drm_a, video, licence_a, KID)
+        keys.wait_vault_writes()
+    assert caplog.record_tuples.count(CONFIRMED) == 1
+
+
+def test_a_replacement_key_in_a_new_dict_is_checked_and_stored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     local = SQLite("local", tmp_path / "local.db")
     poisoned = Remote("poisoned", tmp_path / "poisoned.db")
     poisoned.add_key("SVC", KID, BAD)
@@ -337,15 +379,17 @@ def test_a_replacement_key_in_a_new_dict_is_checked_and_stored(tmp_path: Path, m
         vaults.vaults.append(other)
         drm.content_keys = {KID: vaults.get_key(KID)[0]}
 
-    keys.decrypt_verified(drm, path, licence, KID)
-    keys.wait_vault_writes()
+    with caplog.at_level(logging.WARNING):
+        keys.decrypt_verified(drm, path, licence, KID)
+        keys.wait_vault_writes()
     assert path.read_bytes() == b"plain:" + GOOD.encode()
     assert local.get_key(KID, "SVC") == GOOD
+    assert CONFIRMED not in caplog.record_tuples
 
 
 @pytest.mark.parametrize("replace", [True, False])
 def test_a_cdm_that_confirms_a_key_flagged_on_entry_clears_the_flag(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replace: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, replace: bool
 ) -> None:
     """Another track flagged the pair, then this track's CDM licence answers with the same key."""
     local = SQLite("local", tmp_path / "local.db")
@@ -363,31 +407,13 @@ def test_a_cdm_that_confirms_a_key_flagged_on_entry_clears_the_flag(
         else:
             drm.content_keys[KID] = BAD
 
-    keys.decrypt_verified(drm, path, licence, KID)
-    keys.wait_vault_writes()
+    with caplog.at_level(logging.WARNING):
+        keys.decrypt_verified(drm, path, licence, KID)
+        keys.wait_vault_writes()
     assert path.read_bytes() == b"plain:" + BAD.encode()
     assert not local.is_bad_key(KID, BAD)
     assert local.get_key(KID, "SVC") == BAD
-
-
-def test_a_licence_key_that_replaces_a_bad_local_pair_is_stored(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The local vault held the bad pair when the licence key arrived, so it skipped the KID; store it now."""
-    local = SQLite("local", tmp_path / "local.db")
-    local.add_key("SVC", KID, BAD)
-    vaults = Vaults("SVC")
-    vaults.vaults = [local]
-    keys = make_resolver(monkeypatch, vaults)
-    drm = FakeDRM({KID: vaults.get_key(KID)[0]})
-    path = tmp_path / "video.mp4"
-    path.write_bytes(b"cipher")
-    assert local.add_keys("SVC", {KID: GOOD}) == 0
-
-    keys.decrypt_verified(drm, path, lambda drm, track_kid: drm.content_keys.update({KID: GOOD}), KID)
-    keys.wait_vault_writes()
-    assert local.is_bad_key(KID, BAD)
-    assert local.get_key(KID, "SVC") == GOOD
+    assert CONFIRMED in caplog.record_tuples
 
 
 def test_stale_backup_from_a_killed_run_is_not_restored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -855,6 +881,7 @@ def test_api_vault_reports_the_pair_upstream(monkeypatch: pytest.MonkeyPatch, ca
     vaults.flag_bad_key(KID, BAD)
     assert not calls
     vaults.proven({KID: GOOD}, {})
+    vaults.wait_writes()
     vaults.unflag_bad_key(KID, BAD)
 
     assert calls == [
@@ -866,6 +893,7 @@ def test_api_vault_reports_the_pair_upstream(monkeypatch: pytest.MonkeyPatch, ca
         vaults.supplied(KID, BAD, source)  # type: ignore[arg-type]
         vaults.flag_bad_key(KID, BAD)
         vaults.proven({KID: GOOD}, {})
+        vaults.wait_writes()
 
     calls.clear()
     flag_and_replace(SimpleNamespace(name="other", local=False, report_now=False))

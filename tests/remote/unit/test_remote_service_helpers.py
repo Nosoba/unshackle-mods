@@ -8,9 +8,10 @@ from enum import Enum
 
 import pytest
 
-from tests.remote.sessions import session_entry, stub_service_build
+from tests.remote.sessions import hold_session, session_entry, stub_service_build
 from unshackle.core.manifests.snapshot import match_track
 from unshackle.core.remote_service import RemoteService
+from unshackle.core.run_plan import session_request
 from unshackle.core.titles.episode import Episode
 from unshackle.core.titles.movie import Movie
 from unshackle.core.tracks import Audio, Subtitle, Video
@@ -569,12 +570,8 @@ async def test_session_delete_returns_nested_cache_keys(tmp_path, monkeypatch) -
     async def fake_validated(session_id, request):
         return session
 
-    class FakeStore:
-        async def delete(self, session_id):
-            return True
-
     monkeypatch.setattr(handlers, "get_validated_session", fake_validated)
-    monkeypatch.setattr(session_store, "get_session_store", lambda: FakeStore())
+    monkeypatch.setattr(session_store, "get_session_store", session_store.SessionStore)
 
     response = await handlers.session_delete_handler("sid", None)
     body = json.loads(response.body)
@@ -663,6 +660,7 @@ def test_a_session_create_that_fails_after_the_cache_write_leaves_no_cache_dir(t
     from types import SimpleNamespace
 
     from unshackle.core.api import handlers
+    from unshackle.core.api.session_store import SessionStore
 
     class Stop(Exception):
         pass
@@ -685,14 +683,14 @@ def test_a_session_create_that_fails_after_the_cache_write_leaves_no_cache_dir(t
     stub_service_build(monkeypatch, lambda: SimpleNamespace(log=logging.getLogger("Svc")))
     monkeypatch.setattr("unshackle.core.api.session_store.refuse_while_draining", lambda: None)
 
-    class RefusingStore:
+    class RefusingStore(SessionStore):
         async def create(self, *args, **kwargs):
+            if stop_at == "after_insert":
+                await super().create(*args, **kwargs)
             raise Stop()
 
-        def peek(self, session_id):
-            return object() if stop_at == "after_insert" else None
-
-    monkeypatch.setattr("unshackle.core.api.session_store.get_session_store", RefusingStore)
+    store = RefusingStore()
+    monkeypatch.setattr("unshackle.core.api.session_store.get_session_store", lambda: store)
 
     data = {"service": "TESTSVC", "title_id": "t", "cache": {"token": blob('"t"')}}
     response = asyncio.run(handlers.session_create_handler(data))
@@ -722,9 +720,12 @@ def _remote_service(parent_params: dict, service_params: dict) -> RemoteService:
     svc._server_accounts = {"global": True}
     svc._server_cdm_request = True
     svc._service_params = service_params
+    svc._client_config = {}
+    svc._client_preferences = {}
     svc.session = requests.Session()
     svc.log = logging.getLogger("test")
     svc.client = SimpleNamespace(post=post, server_url="https://server.example")
+    hold_session(svc, None)
     return svc
 
 
@@ -732,6 +733,14 @@ def _sent_create_data(parent_params: dict, service_params: dict) -> dict:
     with pytest.raises(_SentCreate) as exc:
         _remote_service(parent_params, service_params).authenticate()
     return exc.value.args[0]
+
+
+def test_open_session_posts_what_session_request_builds() -> None:
+    parent = {"profile": "work", "lang": ["en"], "range_": [Video.Range.DV], "quality": [1080]}
+    data = _sent_create_data(parent, {"lang": 3})
+    sent = {k: v for k, v in data.items() if k not in ("service", "title_id", "client", "session_id", "plugins")}
+    assert sent == session_request({"no_proxy": True, **parent}, {"lang": 3})
+    assert sent["dl_params"]["lang"] == ["en"]
 
 
 @pytest.mark.parametrize("no_proxy, expected", [(False, {"all": "http://proxy.example:8080"}), (True, {})])
@@ -749,40 +758,6 @@ def test_the_client_session_downloads_through_the_proxy_it_sends(
     assert dict(svc.session.proxies) == expected
     assert svc.session.trust_env is no_proxy  # a proxied session ignores HTTP(S)_PROXY
     assert exc.value.args[0].get("proxy") == (None if no_proxy else "http://proxy.example:8080")
-
-
-def test_dl_selection_travels_nested_and_a_service_option_cannot_override_it() -> None:
-    parent_params = {
-        "lang": ["orig", "es-419"],
-        "v_lang": [],
-        "a_lang": [],
-        "s_lang": ["ko"],
-        "acodec": [Audio.Codec.EC3],
-        "forced_subs": True,
-        "exact_lang": True,
-    }
-    data = _sent_create_data(parent_params, {"lang": 3, "a_lang": "x"})
-    assert data["dl_params"] == {
-        "lang": ["orig", "es-419"],
-        "v_lang": [],
-        "a_lang": [],
-        "s_lang": ["ko"],
-        "acodec": ["EC3"],
-        "forced_subs": True,
-        "exact_lang": True,
-    }
-    assert "lang" not in data and "a_lang" not in data
-    assert data["service_params"] == {"lang": 3, "a_lang": "x"}
-
-
-def test_a_service_profile_option_travels_nested_and_keeps_the_credential_profile() -> None:
-    data = _sent_create_data({"profile": "work"}, {"profile": "QC"})
-    assert data["profile"] == "work"
-    assert data["service_params"] == {"profile": "QC"}
-
-
-def test_no_dl_params_when_the_ctx_has_no_selection() -> None:
-    assert "dl_params" not in _sent_create_data({}, {})
 
 
 def test_resolve_manifest_data_keeps_the_periods_the_server_filtered() -> None:

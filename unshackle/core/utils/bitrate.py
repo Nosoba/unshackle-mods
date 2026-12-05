@@ -15,7 +15,7 @@ from requests import Session
 
 from unshackle.core.binaries import FFProbe
 from unshackle.core.constants import TrackT
-from unshackle.core.session import RnetSession, unrecorded, utf8_text
+from unshackle.core.session import RnetSession, unrecorded
 from unshackle.core.utils.subprocess import log_tool_run
 
 if TYPE_CHECKING:
@@ -357,8 +357,7 @@ def extract_hls(track: Track, session: Session | RnetSession) -> list[Segment]:
     import m3u8
 
     playlist_url = track.url if isinstance(track.url, str) else track.url[0]
-    res = session.get(playlist_url, timeout=PROBE_TIMEOUT)
-    playlist = m3u8.loads(utf8_text(res), uri=playlist_url)
+    playlist = m3u8.loads(track.playlist_text(session, timeout=PROBE_TIMEOUT), uri=playlist_url)
     return hls_segments(playlist.segments)
 
 
@@ -432,14 +431,38 @@ def ffprobe_duration(url: str, session: Session | RnetSession, *, log: logging.L
     return duration
 
 
-def ranged_get(url: str, session: Session | RnetSession, byte_range: str) -> bytes | None:
-    """Fetch a byte range, only accepting a real 206 partial response (never a full 200 body)."""
+def ranged_get(url: str, session: Session | RnetSession, byte_range: str, accept_200: bool = False) -> bytes | None:
+    """Fetch a byte range, only accepting a real 206 partial response.
+
+    With ``accept_200``, a 200 answer to a range from byte 0 gives the start of its body up to the range end. The
+    read streams the body and closes the response at that point.
+    """
     try:
-        res = unrecorded(session, "get", url, headers={"Range": byte_range}, timeout=PROBE_TIMEOUT)
-        if getattr(res, "status_code", 0) != 206:
-            return None
-        content = getattr(res, "content", None)
-        return content if content else None
+        res = unrecorded(
+            session,
+            "get",
+            url,
+            headers={"Range": byte_range},
+            timeout=PROBE_TIMEOUT,
+            stream=accept_200,
+        )
+        try:
+            status = getattr(res, "status_code", 0)
+            if accept_200 and status == 200 and byte_range.startswith("bytes=0-"):
+                size = int(byte_range.partition("-")[2]) + 1
+                body = bytearray()
+                for chunk in res.iter_content(size):
+                    body += chunk
+                    if len(body) >= size:
+                        break
+                return bytes(body[:size]) or None
+            if status != 206:
+                return None
+            content = getattr(res, "content", None)
+            return content if content else None
+        finally:
+            if accept_200:
+                res.close()
     except Exception:
         return None
 

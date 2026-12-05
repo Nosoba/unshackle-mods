@@ -180,7 +180,7 @@ unshackle dl  <FLAGS>  <SERVICE-TAG>  <TITLE>
 A good first command asks for 1080p with English audio:
 
 ```shell title="Your first download"
-unshackle dl -q 1080 -l en EXAMPLE 81234567
+unshackle dl -q 1080 -al en EXAMPLE 81234567
 ```
 
 unshackle will fetch the title, select the tracks that match your flags, and get
@@ -189,16 +189,13 @@ tags the result.
 
 ### Handy first flags
 
-| Flag | Meaning |
-|---|---|
-| `-q`, `--quality` | Target resolution(s), e.g. `-q 1080` or `-q 1080,720`. Defaults to best available. |
-| `-l`, `--lang` | Language(s) for video and audio, e.g. `-l en` or `-l orig,en`. `orig` = the title's original language. Defaults to `orig`. |
-| `-sl`, `--s-lang` | Subtitle language(s); defaults to `all`. |
-| `-v`, `--vcodec` | Video codec, e.g. `-v H.265`. Defaults to any. |
-| `-r`, `--range` | Dynamic range, e.g. `-r HDR10` or `-r DV`. Defaults to `SDR`. |
-| `-w`, `--wanted` | Which episodes, e.g. `-w S01` or `-w S01E01-S01E03`. For music, which tracks, e.g. `-w 1-5` or `-w 2x3` for disc 2 track 3. |
-| `-o`, `--output` | Override the output directory for this run. |
-| `--list` | List the tracks that would be downloaded, then stop. |
+These flags shape a first download. The CLI reference gives what each one does:
+
+- [`-q`/`--quality`, `-v`/`--vcodec`, `-r`/`--range`](../guide/cli-reference.md#quality-codec-bitrate-range)
+- [`-l`/`--lang`, `-sl`/`--s-lang`](../guide/cli-reference.md#language-subtitles)
+- [`-w`/`--wanted`](../guide/cli-reference.md#title-episode-selection)
+- [`-o`/`--output`](../guide/cli-reference.md#output-muxing-files)
+- [`--list`](../guide/cli-reference.md#concurrency-caching-listing)
 
 !!! example "A few realistic variations"
     ```shell
@@ -206,14 +203,14 @@ tags the result.
     unshackle dl -w S01 EXAMPLE 81234567
 
     # 2160p HDR10 with the original-language audio plus English subtitles
-    unshackle dl -q 2160 -r HDR10 -l orig -sl en EXAMPLE 81234567
+    unshackle dl -q 2160 -r HDR10 -al orig -sl en EXAMPLE 81234567
 
     # Just the newest episode of an ongoing show
     unshackle dl --latest-episode EXAMPLE 81234567
     ```
 
-See [Downloading](../guide/downloading.md) for the complete flag reference, including
-codec, bitrate, channel-layout, and track-type selection.
+See the [CLI reference](../guide/cli-reference.md#dl) for every flag, and
+[Downloading](../guide/downloading.md) for codec, bitrate, channel-layout, and track-type selection.
 
 ## 8. Where the output lands
 
@@ -228,8 +225,10 @@ unshackle dl -q 1080 -o /mnt/media/incoming EXAMPLE 81234567
 ```
 
 - unshackle writes **movies** as a single `.mkv` file named from your `movies` template.
-- unshackle writes **TV episodes** straight into the output directory, or into a per-show / per-season
-  folder (from your `series` template) when you pass `--folder`.
+- By default, output is flat: unshackle creates no per-title folder for any title kind.
+- Use `-F`/`--folder` to enable [title folders](../guide/output-and-naming.md#folder-templates),
+  such as a per-show or per-season folder for TV episodes. `--no-folder` forces the flat layout
+  and wins if both flags are set.
 - unshackle builds the filename from your `output_template` and adds IMDb/TMDB/TVDB IDs to
   the file's metadata tags when available.
 
@@ -244,9 +243,10 @@ directories:
 
 - **[Downloading](../guide/downloading.md)**. The full `dl` command: quality, codecs,
   languages, track selection, hybrid Dolby Vision, and output control.
-- **[Configuration](configuration-file.md)**. Every `unshackle.yaml` config key, plus
-  directories, key vaults, proxies, and naming templates.
-- **[REST API](../dev/rest-api/index.md)**. Operate the `serve` server to drive downloads
+- **[Configuration](configuration-file.md)**. Where `unshackle.yaml` lives and what a first
+  config holds. The [Configuration Reference](../reference/configuration/index.md) lists every
+  config key.
+- **[Server Overview](../dev/rest-api/index.md)**. Operate the `serve` server to drive downloads
   over HTTP.
 
 !!! tip "You are never far from help"

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.remote.sessions import hold_session
 from unshackle.core import remote_service
 from unshackle.core.api import handlers
 from unshackle.core.api.errors import APIError
@@ -130,6 +131,15 @@ def test_remote_server_rejects(remote_config, data, code):
     assert e.value.error_code == code
 
 
+@pytest.mark.parametrize(("entry", "proxy"), [({"server_proxy": True}, {"proxy": "ca"}), ({}, {})])
+def test_a_relayed_request_gets_the_geofence_proxy_only_under_server_proxy(remote_config, monkeypatch, entry, proxy):
+    fenced = {**INFO, "geofence": ["ca"]}
+    monkeypatch.setattr(remote_service, "remote_service_list", lambda name: [fenced])
+    monkeypatch.setattr(handlers, "request_policy", lambda request=None: KeyPolicy(entry))
+    data = {"remote": "srv", "service": "example"}
+    assert asyncio.run(handlers.relay_target(data)) == ("srv", fenced, {**data, "service": "EXAMPLE", **proxy})
+
+
 def test_remote_server_applies_the_allowlist_and_reports_an_unreachable_server(remote_config, monkeypatch):
     monkeypatch.setattr(handlers, "request_policy", lambda request=None: KeyPolicy({"services": ["OTHER"]}))
     with pytest.raises(APIError) as e:
@@ -173,7 +183,7 @@ def test_remote_error_carries_its_reason_and_exits_a_cli_run():
 
 def test_quiet_mutes_a_remote_error_the_caller_reports(caplog):
     with caplog.at_level("DEBUG", logger="remote_service"), remote_service.quiet():
-        with remote_service.quiet():
+        with remote_service.quiet(lambda: False):
             remote_service.RemoteError("Server error [SERVICE_ERROR]: refused", "SERVICE_ERROR")
         remote_service.RemoteError("Remote auth failed: bad key", "AUTH")
     remote_service.RemoteError("Server error [NOT_FOUND]: outside", "NOT_FOUND")
@@ -195,19 +205,6 @@ def test_an_unreachable_server_list_logs_one_warning(monkeypatch, caplog):
 
     assert remote_service.remote_service_list("down") is None
     assert [r.levelname for r in caplog.records if r.levelname in ("WARNING", "ERROR")] == ["WARNING"]
-
-
-def test_a_geofenced_remote_service_gets_its_first_allowed_region_as_proxy(monkeypatch):
-    monkeypatch.setattr(handlers, "request_policy", lambda request=None: KeyPolicy({"server_proxy": True}))
-    fenced = {"tag": "EXAMPLE", "geofence": ["US", "ca"], "geoblock": ["us"]}
-    assert handlers.geofence_proxy({}, {"tag": "EXAMPLE", "geofence": ["US", "ca"]}) == {"proxy": "us"}
-    assert handlers.geofence_proxy({}, fenced) == {"proxy": "ca"}
-    assert handlers.geofence_proxy({"proxy": "gb"}, fenced) == {}
-    assert handlers.geofence_proxy({"no_proxy": True}, fenced) == {}
-    assert handlers.geofence_proxy({}, INFO) == {}
-
-    monkeypatch.setattr(handlers, "request_policy", lambda request=None: KeyPolicy({}))
-    assert handlers.geofence_proxy({}, fenced) == {}
 
 
 def test_a_quiet_remote_login_shows_its_last_server_lines_as_a_notice(monkeypatch):
@@ -234,7 +231,8 @@ def test_a_quiet_remote_login_shows_its_last_server_lines_as_a_notice(monkeypatc
 
     remote = object.__new__(remote_service.RemoteService)
     remote.seq = 0
-    remote.client, remote._session_id, remote.auth_notice, remote.auth_qr = Client(), "sid", None, None
+    remote.client, remote.auth_notice, remote.auth_qr = Client(), None, None
+    hold_session(remote)
     remote.log = logging.getLogger("test")
     monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
 

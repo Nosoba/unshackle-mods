@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import ast
 import functools
+import re
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 
-from unshackle.core import remote_channel
+from unshackle.core import remote_channel, remote_lifetime
 from unshackle.core import remote_protocol as protocol
 from unshackle.core import remote_service
 from unshackle.core.api import routes
@@ -23,16 +24,19 @@ CLIENT_METHODS = {
     "probe": "GET",
     "post": "POST",
     "post_optional": "POST",
-    "delete": "DELETE",
     "ws_connect": "GET",
 }
 SERVED = {(method, path): handler for method, path, handler, _ in routes.ROUTES}
+ROOT = Path(__file__).parents[3]
 
 
 @functools.cache
 def client_tree() -> ast.Module:
-    """The client modules as one tree: the remote service and the session channel adapters."""
-    modules = [ast.parse(Path(m.__file__).read_text(encoding="utf-8")) for m in (remote_service, remote_channel)]
+    """The client modules as one tree: the remote service, the session channel adapters and the session lifetime."""
+    modules = [
+        ast.parse(Path(m.__file__).read_text(encoding="utf-8"))
+        for m in (remote_service, remote_channel, remote_lifetime)
+    ]
     return ast.Module(body=[node for module in modules for node in module.body], type_ignores=[])
 
 
@@ -101,6 +105,22 @@ def test_the_server_takes_its_remote_session_routes_from_the_protocol():
     assert {path for path in served_paths if path.startswith("/api/session")} <= protocol_paths
 
 
+def test_the_protocol_page_lists_each_remote_route():
+    """The route table of the protocol page holds the routes that a remote-only server mounts, and no other.
+
+    Each route of the table that the page itself documents has a section of its own.
+    """
+    page = (ROOT / "docs" / "dev" / "rest-api" / "remote-sessions.md").read_text(encoding="utf-8")
+    listed = set(re.findall(r"^\| `(GET|POST|DELETE)` \| `([^`]+)` \|", page, re.MULTILINE))
+    sections = set(re.findall(r"^### `(GET|POST|DELETE) ([^`]+)`$", page, re.MULTILINE))
+    assert listed == {(method, path) for method, path, _, remote in routes.ROUTES if remote}
+    assert sections == listed - {
+        ("GET", protocol.HEALTH_ROUTE),
+        ("GET", protocol.SERVICES_ROUTE),
+        ("POST", protocol.SEARCH_ROUTE),
+    }
+
+
 def test_the_wire_values_stay_what_older_peers_send():
     """Both halves read one record, so only this list catches a renamed value that an older peer still sends."""
     assert {name: getattr(protocol, name) for name in ROUTE_NAMES} == {
@@ -140,6 +160,7 @@ def test_session_transport_keys_are_the_create_body():
     assert SESSION_TRANSPORT_KEYS == {
         "service",
         "title_id",
+        "session_id",
         "profile",
         "service_params",
         "season",
@@ -166,6 +187,7 @@ def test_session_transport_keys_are_the_create_body():
         "best_available",
         "generate_dv",
         "dl_params",
+        "plugins",
     }
 
 

@@ -17,28 +17,43 @@ from langcodes import tag_is_valid
 from unshackle.core.config import config
 from unshackle.core.constants import AnyTrack
 from unshackle.core.credential import Credential
-from unshackle.core.drm import ClearKey, MonaLisa, real_kids
+from unshackle.core.drm import ClearKey, real_kids
 from unshackle.core.drm.cenc import drm_stub
 from unshackle.core.drm.discovery import drm_from_init_segment
 from unshackle.core.manifests import DASH, HLS, ISM, MissingLanguageError, snapshot
 from unshackle.core.proxies.resolve import REGION_QUERY
 from unshackle.core.remote_protocol import APIErrorCode, coded
 from unshackle.core.remote_service import resolve_proxy_arg, segment_uri_filter
-from unshackle.core.session import failure_response, record_requests, utf8_text
-from unshackle.core.title_source import KeyArrival, TitleSource
-from unshackle.core.titles import Episode, Movies, Series, Title_T, Titles_T, remap_titles
+from unshackle.core.session import failure_response, record_requests
+from unshackle.core.title_source import HeldKeys, KeyArrival, KeyBatch, TitleSource
+from unshackle.core.titles import Album, Episode, Movies, Series, Song, Title_T, Titles_T, remap_titles
 from unshackle.core.tracks import Audio, Chapter, Chapters, Subtitle, Tracks, Video
 from unshackle.core.tracks.attachment import Attachment
 from unshackle.core.tracks.track import Track
 from unshackle.core.utils import run_proxy
 from unshackle.core.utils.collections import ci_get
-from unshackle.core.wire import build_title, drm_from_dict, track_from_dict
+from unshackle.core.wire import apply_track_dict, build_title, drm_from_dict, export_system, track_from_dict
 
 log = logging.getLogger("import")
 E = TypeVar("E", bound=Enum)
 
 PARSERS: dict[str, type[DASH] | type[HLS] | type[ISM]] = {"DASH": DASH, "HLS": HLS, "ISM": ISM}
 MANIFEST_DATA_KEYS = {"DASH": "dash", "ISM": "ism"}
+# None: no DRM is rebuilt from another tool's HLS AES-128 or from a v2 export's ClearKeyCENC
+SHARED_SYSTEMS = {
+    "widevine": "Widevine",
+    "playready": "PlayReady",
+    "clearkey": "ClearKeyCENC",
+    "aes-128": None,
+    "clearkeycenc": None,
+}
+
+
+def shared_system(system: str) -> str | None:
+    """The export-form system of a shared-format DRM entry, or None for one that rebuilds no DRM."""
+    if not system:
+        return None
+    return SHARED_SYSTEMS[system] if system in SHARED_SYSTEMS else export_system(system)
 
 
 def fallback_language(language: Any) -> Any | None:
@@ -73,7 +88,7 @@ def hls_playlist_kids(track: Any, session: requests.Session | None = None) -> se
     """
     http = session or requests.Session()
     try:
-        playlist = m3u8.loads(utf8_text(http.get(str(track.url))), uri=str(track.url))
+        playlist = m3u8.loads(track.playlist_text(http), uri=str(track.url))
         keys = [k for k in playlist.keys if k is not None and k.method != "NONE"]
     except Exception as e:
         log.warning(f"Cannot read the media playlist of {track.id} for its KIDs: {e!r}")
@@ -136,7 +151,7 @@ def resolve_import_manifest_data(
     saved: dict[str, Any] | None = None,
     content_periods: dict[str, list[str]] | None = None,
 ) -> None:
-    """Fill ``track.data`` for DASH/ISM tracks rebuilt from export dicts.
+    """Fill ``track.data`` for DASH/ISM tracks rebuilt from export dicts, and the saved HLS playlist text of each track.
 
     Exports can be without ``manifest_url`` (for example, when the service never set
     ``title.tracks.manifest_url``) or carry one MPD per adaptation set. A track takes its
@@ -144,6 +159,7 @@ def resolve_import_manifest_data(
     matched to a locally parsed representation before download. A track that matches none is
     dropped with a warning, since without its manifest data it fails only when it downloads.
     """
+    snapshot.restore_playlists(tracks, saved)
     if manifest_type not in MANIFEST_DATA_KEYS:
         return
 
@@ -189,9 +205,7 @@ def resolve_import_manifest_data(
     unmatched = {str(track.id) for track in pending if not track.data.get(data_key)}
     for track_id in unmatched:
         log.warning(f"Skipping exported track {track_id}: its {manifest_type} manifest no longer lists it")
-    tracks.select_video(lambda t: str(t.id) not in unmatched)
-    tracks.select_audio(lambda t: str(t.id) not in unmatched)
-    tracks.select_subtitles(lambda t: str(t.id) not in unmatched)
+    tracks.drop(unmatched)
 
 
 def parse_codec(codec: type[E], parse: Callable[[str], E], value: Any) -> E | None:
@@ -374,9 +388,13 @@ class ImportService(TitleSource):
             build_title(self.title_meta(entry), self.service_tag, fallback_id=title_id)
             for title_id, entry in self.titles_data.items()
         ]
-        self.titles = (
-            Series(titles_list) if titles_list and isinstance(titles_list[0], Episode) else Movies(titles_list)
-        )
+        first = titles_list[0] if titles_list else None
+        if isinstance(first, Episode):
+            self.titles = Series(titles_list)
+        elif isinstance(first, Song):
+            self.titles = Album(titles_list)
+        else:
+            self.titles = Movies(titles_list)
         return self.titles
 
     @staticmethod
@@ -405,18 +423,22 @@ class ImportService(TitleSource):
         """Reconstruct the title's tracks from the export.
 
         DASH/ISM: re-fetch and re-parse ``manifest_url`` for the full ladder on that MPD (the importer
-        picks quality with normal dl flags, and injects the keys by KID later), then merge in exported
-        DASH/ISM tracks from other MPDs (e.g. a separate HEVC manifest) and direct-URL side-loads.
+        picks quality with normal dl flags, and injects the keys by KID later). A re-parsed track takes
+        the values its exported dict records, since the service can set them after the parse. Then
+        merge in exported DASH/ISM tracks from other MPDs (e.g. a separate HEVC manifest) and direct-URL
+        side-loads.
         A service side-loads its own subtitles when the manifest's are the worse copy, so any
         direct-URL subtitle in the export means unshackle drops the whole re-parsed subtitle
         set in favour of the exported one.
         HLS/URL: rebuild from the stored per-track dicts, since the variant is re-fetched from
         track.url at download time and a master playlist can hand out a new token on every fetch.
         An export from another tool with no manifest gets all its tracks from its file rows.
+        A DRM system of the title that this version does not know stops the title (``title_drm_dicts``).
         """
         title_id = str(title.id)
         if title_id in self.tracks_by_title:
             return self.tracks_by_title[title_id]
+        self.title_drm_dicts(title_id)
 
         entry = self.titles_data.get(title_id, {})
         tracks_map: dict[str, Any] = entry.get("tracks") or {}
@@ -462,15 +484,21 @@ class ImportService(TitleSource):
                         f"Failed to parse the {manifest_type} manifest for '{title}': {e}"
                     )
             for parsed_track in parsed:
+                exported = tracks_map.get(str(parsed_track.id))
+                if exported and exported.get("type") == type(parsed_track).__name__:
+                    try:
+                        apply_track_dict(parsed_track, exported)
+                    except Exception as e:
+                        self.log.warning(f"Keeping the manifest values of exported track {parsed_track.id!r}: {e}")
                 tracks.add(parsed_track)
             parsed_ids = {str(t.id) for t in tracks}
             url_dicts = [t for t in tracks_map.values() if t.get("descriptor", "URL") == "URL"]
             # Merge back only tracks from another manifest, such as a separate HEVC one, or that
-            # the snapshot keeps as a one-track fragment; the re-parse already covers manifest_url's
-            # own. Query stripped when comparing, since a service can sign the URL it fetches and
-            # register the bare one for the same manifest.
+            # the snapshot restores by id (a one-track fragment, another tree of the same URL); the
+            # re-parse already covers the rest. Query stripped when comparing, since a service can
+            # sign the URL it fetches and register the bare one for the same manifest.
             manifest_base = str(manifest_url).split("?")[0]
-            fragments = snapshot.fragment_ids(entry.get("snapshot"))
+            fragments = snapshot.restored_ids(entry.get("snapshot"), str(manifest_url))
             foreign_dicts = [
                 t
                 for t in tracks_map.values()
@@ -613,7 +641,7 @@ class ImportService(TitleSource):
         return {UUID(hex=kid): key for kid, key in keys.items()}
 
     def title_drm_dicts(self, title_id: str) -> list[dict[str, Any]]:
-        """The title's DRM entries in ``drm_from_dict`` form.
+        """The title's DRM entries in ``drm_from_dict`` form; a system this version does not know raises.
 
         unshackle's own export keeps the exact ``to_dict`` output under ``x-unshackle``, so a
         ClearKeyCENC licence URL or a PlayReady PSSH comes back byte for byte.
@@ -623,11 +651,12 @@ class ImportService(TitleSource):
             return []
         own = (entry.extensions.get("x-unshackle") or {}).get("drm")
         if own:
+            for d in own:
+                export_system(d.get("system"))
             return list(own)
         out = []
         for d in entry.drm:
-            system = {"widevine": "Widevine", "playready": "PlayReady", "clearkey": "ClearKeyCENC"}.get(d.system)
-            if system:
+            if system := shared_system(d.system):
                 out.append({"system": system, "pssh_b64": d.pssh, "kids": list(entry.keys)})
         return out
 
@@ -650,12 +679,14 @@ class ImportService(TitleSource):
     def rebuild_drm(self, track_dict: dict[str, Any], title_id: str) -> list[Any] | None:
         """Rebuild a DRM object (from stored PSSH, falling back to a stub) with the exported keys.
 
+        A DRM system that this version does not know stops the track instead of becoming a stub.
+
         Keys and DRM are title-level in the shared format; a legacy v2 track dict that still
         carries its own is honoured first. The track's row in the export can list its KIDs;
         then the track gets only their keys, and the DRM entry that names them. Without that
         list, a title with more than one DRM entry does not say which entry is this track's,
-        so the track gets a stub that names every exported KID instead of a guess. A rebuilt
-        PSSH holds only the keys for the KIDs it names.
+        so the track gets a stub that names every exported KID instead of a guess, bridged when
+        any entry is. A rebuilt PSSH holds only the keys for the KIDs it names.
 
         A track that declares no content key, DRM or KID of its own is clear if it is a subtitle,
         or if the export lists the KIDs of its other tracks. Only a video or audio track in an
@@ -677,6 +708,7 @@ class ImportService(TitleSource):
             drm_dicts = [d for d in drm_dicts if row_kids & {str(kid).lower() for kid in d.get("kids") or []}]
         if not drm_dicts and not keys and not row_kids:
             return None
+        systems = [export_system(d.get("system")) for d in drm_dicts]
 
         drm_obj = None
         if drm_dicts and (own_drm or len(drm_dicts) == 1):
@@ -691,8 +723,8 @@ class ImportService(TitleSource):
 
         stub_kids = list(keys) or sorted(row_kids or [])
         if drm_obj is None and stub_kids:
-            drm_type = (drm_dicts[0].get("system", "Widevine").lower()) if drm_dicts else "widevine"
-            drm_obj = drm_stub(drm_type, stub_kids)
+            drm_obj = drm_stub(systems[0].lower() if systems else "widevine", stub_kids)
+            drm_obj.bridged = any(d.get("bridged") for d in drm_dicts)
 
         if drm_obj is None:
             return None
@@ -705,7 +737,7 @@ class ImportService(TitleSource):
         """Always False: an import licenses nothing."""
         return False
 
-    def license_track(self, track: AnyTrack, drm: Any, kid: UUID | None = None) -> dict[UUID, str] | None:
+    def license_track(self, track: AnyTrack, drm: Any, kid: UUID | None = None) -> HeldKeys | None:
         """Raise the error that names the KIDs of ``track`` neither the export nor a vault holds."""
         raise self.missing_key(track)
 
@@ -713,21 +745,18 @@ class ImportService(TitleSource):
         """Raise the error that names the track: an export holds no content key of a whole-file cipher."""
         raise self.missing_key(track)
 
-    def vault_source(self, kid: UUID, key: str) -> None:
-        """Always None: no server vault serves an import."""
-        return None
-
     @property
     def server_vault(self) -> None:
         """Always None: an import has no server to push content keys to."""
         return None
 
-    def resolve_server_keys(self, title: Title_T) -> None:
-        """Inject exported keys into the selected encrypted tracks by KID (no network).
+    def batch_keys(self, title: Title_T) -> KeyBatch:
+        """The exported keys of the selected encrypted tracks by KID (no network).
 
-        dl.py calls this method after selection. It touches only encrypted video and audio
-        tracks. A track gets only the content keys for the KIDs it declares: first the KIDs
-        its row in the export lists, which needs no probe, then the KIDs of its DRM, manifest
+        dl.py calls this method after selection. It keys only encrypted video and audio
+        tracks, and never an HLS AES-128 track, which fetches its own key. A track gets only
+        the content keys for the KIDs it declares: first the KIDs its row in the export lists,
+        which needs no probe, then the KIDs of its DRM, manifest
         or init segment. It gets the whole title pool only when it declares no KID. Encrypted
         DASH tracks (no DRM at parse time)
         get a stub holding the content keys, which DASH.download_track preserves. The
@@ -736,10 +765,11 @@ class ImportService(TitleSource):
         """
         pool = self.key_pool(str(title.id)) or self.key_pool()
         if not pool:
-            return
+            return KeyBatch()
 
         system = self.exported_drm_system()
         title_id = str(title.id)
+        entries: dict[str, HeldKeys] = {}
 
         for track in title.tracks:
             if not isinstance(track, (Video, Audio)):
@@ -753,17 +783,14 @@ class ImportService(TitleSource):
                 if declared is None:
                     continue
                 keys = {kid: key for kid, key in pool.items() if kid in declared} if declared else pool
-            if track.drm:
-                drm_obj: Any = next(iter(track.drm))
-                # HLS AES-128 fetches its own key, and MonaLisa's content_keys is a read-only view.
-                if isinstance(drm_obj, (ClearKey, MonaLisa)):
-                    continue
-            else:
-                drm_obj = drm_stub(system, [kid.hex for kid in (declared or pool)])
-            for kid, key in keys.items():
-                drm_obj.content_keys[kid] = key
-            track.drm = [drm_obj]
-            self.server_cdm_type = drm_obj.__class__.__name__.lower()
+            own = next(iter(track.drm), None) if track.drm else None
+            if isinstance(own, ClearKey):
+                continue
+            entries[str(track.id)] = HeldKeys(keys=keys, system=system, kids=tuple(declared or pool), own_drm=True)
+            self.server_cdm_type = (
+                own.__class__.__name__.lower() if own else ("playready" if system == "playready" else "widevine")
+            )
+        return KeyBatch(entries)
 
     @classmethod
     def track_is_encrypted(cls, track: Any, session: requests.Session | None = None) -> bool:
@@ -818,10 +845,10 @@ class ImportService(TitleSource):
         return None
 
     def exported_drm_system(self) -> str:
-        """The DRM system the exporter licensed (e.g. 'playready'), defaulting to widevine."""
+        """The first DRM system this version knows that the exporter licensed (e.g. 'playready'), defaulting to widevine."""
         for entry in self.doc.titles:
             for d in entry.drm:
-                if d.system:
+                if d.system in SHARED_SYSTEMS:
                     return d.system
         return "widevine"
 

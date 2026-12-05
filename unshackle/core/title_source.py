@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from abc import ABCMeta, abstractmethod
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
 from http.cookiejar import CookieJar
@@ -55,6 +56,33 @@ class CacheIdentity(NamedTuple):
     account_hash: str | None
 
 
+@dataclass(frozen=True)
+class HeldKeys:
+    """The content keys a server key source holds for one track, where each came from, and the DRM they go on.
+
+    A content key whose KID is in ``vault_kids`` came from a server vault and stays unproven until a decode passes;
+    any other came from a licence. The content keys go on a stub of ``system`` that names ``kids``, a FairPlay
+    bridge stub when ``bridged``, or on the track's own DRM when ``own_drm`` and the track has one. ``file_key``
+    is the content key of a whole-file cipher.
+    """
+
+    keys: dict[UUID, str] = field(default_factory=dict)
+    vault_kids: frozenset[UUID] = frozenset()
+    system: str = "widevine"
+    kids: tuple[UUID, ...] = ()
+    bridged: bool = False
+    own_drm: bool = False
+    file_key: str | None = None
+
+
+@dataclass(frozen=True)
+class KeyBatch:
+    """The content keys of the tracks of one title by track id, and the ids of the tracks asked for keys that got none."""
+
+    tracks: dict[str, HeldKeys] = field(default_factory=dict)
+    unanswered: frozenset[str] = frozenset()
+
+
 class ServerKeySource(Protocol):
     """A title source whose content keys dl gets before ``prepare_drm``: a remote session or an import."""
 
@@ -70,25 +98,23 @@ class ServerKeySource(Protocol):
     def local_cdm(self) -> Any:
         """The CDM of this machine for a track ``licenses_locally`` names, or None."""
 
-    def resolve_server_keys(self, title: Title_T) -> None:
-        """Put the content keys the server or the export holds on the tracks of ``title``."""
+    def batch_keys(self, title: Title_T) -> KeyBatch:
+        """The content keys the server or the export holds for the tracks of ``title``."""
 
     def licenses_locally(self, track: AnyTrack) -> bool:
         """True when this machine's own CDM licenses ``track`` instead of the server."""
 
-    def license_track(self, track: AnyTrack, drm: Any, kid: UUID | None = None) -> dict[UUID, str] | None:
+    def license_track(self, track: AnyTrack, drm: Any, kid: UUID | None = None) -> HeldKeys | None:
         """The content keys the server licenses for ``drm`` of ``track``, or None when it hands ``track`` to this machine's CDM.
 
         Call it only for a track ``licenses_locally`` does not name; after None, it names the track. ``kid`` is
-        the KID the answer must hold. A failed request returns no keys. A refusal this machine cannot take over
-        raises ClickException.
+        the KID the answer must hold. A failed request or an answer without that content key hands the track to
+        this machine only when the service's own ``cdm`` entry named its device. Otherwise it, a track with no
+        header and a refusal this machine cannot take over raise a DRM_ERROR ClickException.
         """
 
     def license_file(self, track: AnyTrack) -> str:
         """The content key the server licenses for the whole-file cipher of ``track``; a refusal raises."""
-
-    def vault_source(self, kid: UUID, key: str) -> ServerVault | None:
-        """The server vault when it served ``key`` for ``kid``, else None. That content key must pass a decrypt check."""
 
     @property
     def server_vault(self) -> ServerVault | None:
@@ -102,15 +128,16 @@ class TitleSource(metaclass=ABCMeta):
     dl asks the source what it can do (``key_arrival``, ``key_source``, ``cache_identity``, ``login_cookies``).
     """
 
-    NO_SUBTITLES: bool = False  # the source has no subtitles; dl skips the subtitle and caption extraction.
-    ANIME: bool = False  # service catalogue is anime; metadata lookups prefer AniList. Title.anime overrides per title.
-    METADATA_PROVIDER: str | None = None  # metadata lookups try this provider first. Title.metadata_provider overrides.
-    DAILY: bool = False  # catalog is daily/date-based. episodes are named by air date. Title.daily overrides per title.
+    NO_SUBTITLES: bool = False
+    ANIME: bool = False
+    METADATA_PROVIDER: str | None = None
+    DAILY: bool = False
 
     ctx: click.Context
     log: logging.Logger
     session: requests.Session
     credential: Credential | None = None
+    cookie_file: str | None = None
     current_region: str | None = None
     title_cache: TitleCacher | None = None
 
@@ -140,7 +167,8 @@ class TitleSource(metaclass=ABCMeta):
             title_id = self.title_id
         else:
             title_id = None
-        return CacheIdentity(self.title_cache, title_id, self.current_region, get_account_hash(self.credential))
+        account = get_account_hash(self.credential, self.cookie_file)
+        return CacheIdentity(self.title_cache, title_id, self.current_region, account)
 
     @abstractmethod
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
@@ -222,6 +250,14 @@ class TitleSource(metaclass=ABCMeta):
             `signatures` in get_tracks.
         """
         return None
+
+    def fairplay_bridge(self) -> Callable[..., Any] | None:
+        """The service's ``get_fairplay_bridge_license``, or None: only a service with it gets FairPlay-only tracks bridged.
+
+        The hook gets a PlayReady or Widevine challenge for the key IDs of the init segments, with ``challenge``,
+        ``title``, ``track``, ``drm_system`` and the extras of that system's licence callback.
+        """
+        return getattr(self, "get_fairplay_bridge_license", None)
 
     @abstractmethod
     def get_titles(self) -> Titles_T:
@@ -312,4 +348,16 @@ class TitleSource(metaclass=ABCMeta):
         """
 
 
-__all__ = ("CacheIdentity", "KeyArrival", "ServerKeySource", "TitleSource")
+def service_licence(source: TitleSource, drm_system: str, **kwargs: Any) -> Any:
+    """Call the licence callback of ``source`` for a ``drm_system`` challenge, with the ``kwargs`` it declares.
+
+    A track with a bridged stub goes to ``source.fairplay_bridge()`` with ``drm_system``; any other track goes to
+    ``get_playready_license`` or ``get_widevine_license``.
+    """
+    bridged = any(getattr(drm, "bridged", False) for drm in getattr(kwargs.get("track"), "drm", None) or [])
+    hook = source.fairplay_bridge() if bridged else None
+    fn = hook or (source.get_playready_license if drm_system == "playready" else source.get_widevine_license)
+    return fn(**declared_kwargs(fn, {**kwargs, "drm_system": drm_system} if hook else kwargs))
+
+
+__all__ = ("CacheIdentity", "KeyArrival", "ServerKeySource", "TitleSource", "service_licence")

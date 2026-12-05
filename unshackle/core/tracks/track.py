@@ -23,11 +23,12 @@ from requests import Session
 from requests.adapters import HTTPAdapter, Retry
 
 from unshackle.core import binaries
-from unshackle.core.cdm.detect import is_playready_cdm, is_widevine_cdm
+from unshackle.core.cdm.choice import SYSTEMS
+from unshackle.core.cdm.detect import cdm_system, is_playready_cdm
 from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_CANCELLED, DOWNLOAD_LICENCE_ONLY, DownloadCancelled
 from unshackle.core.downloaders.requests import requests
-from unshackle.core.drm import DRM_T, PlayReady, Widevine
+from unshackle.core.drm import DRM_T, CustomDRM, PlayReady, Widevine
 from unshackle.core.drm.cbcs import SampleDecrypter
 from unshackle.core.drm.cenc import cenc_key, init_kid
 from unshackle.core.drm.verify import (
@@ -403,6 +404,8 @@ class DownloadContext:
     """Called by the HLS step with a track and its wanted media segments, before they download."""
     sample_decrypter: Callable[[int], bytes | SampleDecrypter] | None = None
     """The service's key or `cbcs.SampleDecrypter` for a 1-based `stsd` entry, for a track it decrypts itself."""
+    fairplay_bridge: bool = False
+    """The service has a FairPlay bridge hook, so the HLS step may license a FairPlay-only track as PlayReady or Widevine."""
 
     def ensure_session(self) -> AnySession:
         """Return the HTTP session, or a new ``Session`` if none was set."""
@@ -653,6 +656,8 @@ class Track:
           - playlist: m3u8.model.Playlist - The primary track information.
           - media: m3u8.model.Media - The audio/subtitle track information.
           - segment_durations: list[int] - A list of each segment's duration.
+          - playlist_text: str - The media playlist, set by a service that has its text and no
+            playlist URL. Its segment URIs resolve against the track URL.
         - "dash" used by the DASH class.
           - manifest: lxml.ElementTree - DASH MPD manifest.
           - period: lxml.Element - The period of this track.
@@ -660,6 +665,11 @@ class Track:
           - representation: lxml.Element - The representation of this track.
           - timescale: int - The timescale of the track's segments.
           - segment_durations: list[int] - A list of each segment's duration.
+
+        A service can set:
+
+        - "own_stream_only": bool - Mux only the track of the same kind from the file: a video
+          without the audio its file holds, or an audio track without the video in its file.
 
         You should not add, change, or remove any data within reserved keys.
         You may use their data, but note that these values can change or be removed
@@ -770,12 +780,13 @@ class Track:
         download_processes: int = 1,
         on_segments: Callable[["Track", list[Any]], None] | None = None,
         sample_decrypter: Callable[[int], bytes | SampleDecrypter] | None = None,
+        fairplay_bridge: bool = False,
     ) -> None:
         """Download and optionally Decrypt this Track, then emit TRACK_DOWNLOADED.
 
         For a URL-descriptor Video or Audio track with no `drm` set, unshackle probes the DRM from the
         track's init data and stores it on the track, so a service need not declare `drm` itself.
-        `sample_decrypter` decrypts a track the service decrypts itself (see DownloadContext).
+        `sample_decrypter` and `fairplay_bridge` go on the DownloadContext.
         """
         from unshackle.core.manifests import DASH, HLS, ISM, url
         from unshackle.core.manifests.segment_pipeline import licensing
@@ -852,6 +863,7 @@ class Track:
                 cdm=cdm,
                 on_segments=on_segments,
                 sample_decrypter=sample_decrypter,
+                fairplay_bridge=fairplay_bridge,
             )
             if self.descriptor in manifest_parsers:
                 manifest_parsers[self.descriptor].download_track(track=self, ctx=ctx)
@@ -953,7 +965,7 @@ class Track:
         return f"{name} {label}" if name else label
 
     def get_drm_for_cdm(self, cdm: object | None) -> DRM_T | None:
-        """Return the DRM matching the provided CDM, if available."""
+        """Return the DRM of the system of the provided CDM, if the track has one, else its first DRM."""
         if not self.drm:
             return None
 
@@ -963,15 +975,20 @@ class Track:
                 if isinstance(drm, wanted):
                     return drm
 
-        if is_widevine_cdm(cdm):
+        system = cdm_system(cdm)
+        if system == "widevine":
             for drm in self.drm:
                 if isinstance(drm, Widevine):
                     return drm
-        elif is_playready_cdm(cdm):
+        elif system == "playready":
             playready = [drm for drm in self.drm if isinstance(drm, PlayReady)]
             if playready:
                 playready[0].absorb(*playready[1:])
                 return playready[0]
+        else:
+            for drm in self.drm:
+                if isinstance(drm, CustomDRM) and drm.plugin_id == system:
+                    return drm
 
         return next(iter(self.drm))
 
@@ -1032,10 +1049,29 @@ class Track:
 
         return self.load_drm_from_playlist()
 
-    def load_drm_from_playlist(self, session: Any = None) -> bool:
+    def held_playlist(self) -> str | None:
+        """The HLS media playlist text the track holds: ``data["hls"]["playlist_text"]``, else the ``from_file`` text."""
+        text = (self.data.get("hls") or {}).get("playlist_text")
+        if text is None and self.from_file:
+            text = self.from_file.read_text(encoding="utf-8")
+        return text
+
+    def playlist_text(self, session: Any, **kwargs: Any) -> str:
+        """The HLS media playlist text the track holds, else the one at its URL; a response that is not ok raises."""
+        text = self.held_playlist()
+        if text is None:
+            assert isinstance(self.url, str)
+            response = session.get(self.url, **kwargs)
+            if not getattr(response, "ok", True):
+                raise ValueError(f"Failed to request the media playlist of track {self.id}: {response.status_code}")
+            text = utf8_text(response)
+        return text
+
+    def load_drm_from_playlist(self, session: Any = None, bridge: bool = False) -> bool:
         """Load the Widevine and PlayReady DRM of the EXT-X-KEY and EXT-X-SESSION-KEY tags of this track's playlist.
 
         It skips a tag that gives no DRM, and raises ValueError when the fetch fails or when every such tag fails.
+        With ``bridge`` it builds both stubs for the key IDs that ``HLS.get_bridge_kids`` finds when no tag gives a DRM.
         """
         if self.drm:
             self.needs_drm_loading = False
@@ -1048,7 +1084,7 @@ class Track:
         session = self.session or session or run_proxy.fallback_session()
         try:
             assert isinstance(self.url, str)
-            playlist = m3u8.loads(utf8_text(session.get(self.url)), self.url)
+            playlist = m3u8.loads(self.playlist_text(session), self.url)
         except Exception as e:
             raise ValueError(f"Failed to load DRM from playlist for track {self.id}: {e}")  # noqa: B904
 
@@ -1063,12 +1099,18 @@ class Track:
             except Exception as e:
                 logging.getLogger("track").debug(f"Skipping HLS key {key} of track {self.id}: {e!r}")
                 error = e
+        if error and not drm_list:
+            raise ValueError(f"Failed to load DRM from playlist for track {self.id}: {error}")
+        if bridge and not drm_list:
+            segments = [
+                s for s in playlist.segments if not (callable(self.OnSegmentFilter) and self.OnSegmentFilter(s))
+            ]
+            if kids := HLS.get_bridge_kids(playlist, segments, self, HLS.init_reader(playlist, session)):
+                drm_list = [HLS.bridge_stub(system, kids) for system in SYSTEMS]
         if drm_list:
             self.drm = drm_list
             self.needs_drm_loading = False
             return True
-        if error:
-            raise ValueError(f"Failed to load DRM from playlist for track {self.id}: {error}")
         return False
 
     def get_init_segment(
@@ -1164,10 +1206,11 @@ class Track:
 
         A given ``bsf_v`` goes into the same pass as ``-bsf:v``, which normalises video VUI
         colour metadata without a second full-file remux. Repackaging is mandatory. The
-        bitstream filter is best-effort: if the combined pass fails, and it is not the
-        AAC-retry case, unshackle tries it again once without ``bsf_v`` so the remux still
-        succeeds. Returns True if unshackle applied the requested ``bsf_v`` (always False
-        when ``bsf_v`` is None, because the caller requested nothing).
+        bitstream filter is best-effort: if the combined pass fails, unshackle tries it again
+        once without ``bsf_v`` so the remux still succeeds, and the caller falls back to
+        ``normalize_vui``. Returns True if unshackle applied
+        the requested ``bsf_v`` (always False when ``bsf_v`` is None, because the caller
+        requested nothing).
         """
         if not self.path or not self.path.exists():
             raise ValueError("Cannot repackage a Track that has not been downloaded.")
@@ -1179,7 +1222,7 @@ class Track:
         original_path = self.path
         output_path = original_path.with_stem(f"{original_path.stem}_repack")
 
-        def ffmpeg(extra_args: list[str] | None = None, bsf: str | None = None) -> None:
+        def ffmpeg(bsf: str | None = None) -> None:
             args: list[str | Path] = [
                 ffmpeg_bin,
                 "-nostdin",
@@ -1188,7 +1231,6 @@ class Track:
                 "error",
                 "-i",
                 original_path,
-                *(extra_args or []),
             ]
 
             if hasattr(self, "data") and self.data.get("audio_language"):
@@ -1210,7 +1252,7 @@ class Track:
                     "-map_metadata",
                     "-1",
                     "-fflags",
-                    "bitexact",
+                    "+bitexact",
                     "-codec",
                     "copy",
                     "-strict",
@@ -1235,17 +1277,11 @@ class Track:
         try:
             ffmpeg(bsf=bsf_v)
             bsf_applied = bsf_v is not None
-        except subprocess.CalledProcessError as e:
-            if b"Malformed AAC bitstream detected" in e.stderr:
-                ffmpeg(["-y", "-bsf:a", "aac_adtstoasc"], bsf=bsf_v)
-                bsf_applied = bsf_v is not None
-            elif bsf_v is not None:
-                # Repack is mandatory, the VUI bitstream filter is best-effort: retry
-                # without it so the remux still succeeds; caller falls back to normalize_vui.
-                output_path.unlink(missing_ok=True)
-                ffmpeg()
-            else:
+        except subprocess.CalledProcessError:
+            if bsf_v is None:
                 raise
+            output_path.unlink(missing_ok=True)
+            ffmpeg()
 
         original_path.unlink()
         self.path = output_path

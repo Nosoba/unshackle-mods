@@ -1,6 +1,6 @@
 import re
 from abc import ABC
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Sequence
 from typing import Any
 
 from langcodes import Language
@@ -32,6 +32,7 @@ SONG_FIELDS = (
     "synced_lyrics",
     "lyrics_suffix",
     "artwork_url",
+    "position",
 )
 """The `Song` attributes a remote session sends, beyond the fields every title has."""
 
@@ -55,6 +56,8 @@ MUSIC_DATA_KEYS = (
     "quality_label",
     "lossless",
     "hires",
+    "bit_depth",
+    "sample_rate",
     "atmos",
     "duration",
     "released_at",
@@ -65,6 +68,20 @@ MUSIC_DATA_KEYS = (
     "skip_reason",
 )
 """The `Song.data` keys the music tagger and renderer read, which a remote session sends as `music_data`."""
+
+MUSIC_FIELDS = (
+    "kind",
+    "title",
+    "artist",
+    "year",
+    "total_tracks",
+    "total_discs",
+    "artwork_url",
+    "total_duration",
+    "owner",
+    "description",
+)
+"""The `Music` attributes a remote session sends as `collection`; each is also a constructor argument."""
 
 
 def song_metadata(song: Any) -> dict[str, Any]:
@@ -77,6 +94,8 @@ def song_metadata(song: Any) -> dict[str, Any]:
 
 
 class Song(Title):
+    position: int | None = None
+
     def __init__(
         self,
         id_: Any,
@@ -103,10 +122,13 @@ class Song(Title):
         artwork_url: str | None = None,
         synced_lyrics: str | None = None,
         lyrics_suffix: str | None = None,
+        position: int | None = None,
     ) -> None:
         """`lyrics` is the plain text the tagger embeds.
 
-        `synced_lyrics` (timed LRC or TTML) is saved beside the audio file with `lyrics_suffix` (".lrc", ".ttml").
+        `position` is the number in a playlist: it replaces `track` in the listing and in `-w`, not in tags or names.
+
+        `synced_lyrics` (timed LRC, SRT or TTML) is saved beside the audio file with `lyrics_suffix` (".lrc", ".srt", ".ttml").
         """
         super().__init__(id_, service, language, data)
 
@@ -164,6 +186,9 @@ class Song(Title):
         if lyrics_suffix is not None and not (isinstance(lyrics_suffix, str) and lyrics_suffix.startswith(".")):
             raise TypeError(f"Expected lyrics_suffix to be a str starting with '.', not {lyrics_suffix!r}")
 
+        if position is not None and (isinstance(position, bool) or not isinstance(position, int)):
+            raise TypeError(f"Expected position to be an int, not {position!r}")
+
         name = name.strip()
         artist = artist.strip()
         album = album.strip()
@@ -189,6 +214,8 @@ class Song(Title):
             raise ValueError(f"Song total_tracks cannot be {total_tracks}")
         if total_discs is not None and total_discs <= 0:
             raise ValueError(f"Song total_discs cannot be {total_discs}")
+        if position is not None and position <= 0:
+            raise ValueError(f"Song position cannot be {position}")
 
         self.name = name
         self.artist = artist
@@ -210,6 +237,12 @@ class Song(Title):
         self.artwork_url = artwork_url
         self.synced_lyrics = synced_lyrics.strip() if synced_lyrics else None
         self.lyrics_suffix = lyrics_suffix
+        self.position = position
+
+    @property
+    def listing_number(self) -> tuple[int, int]:
+        """The disc and track that the listing shows and ``-w`` selects; a position is always on disc 1."""
+        return (1, self.position) if self.position else (self.disc, self.track)
 
     def __str__(self) -> str:
         return "{artist} - {album} ({year}) / {track:02}. {name}".format(
@@ -221,9 +254,9 @@ class Song(Title):
 
         A song shares the episode key space, its disc reading as the season and its track
         as the episode, so ``-w 1-5`` takes tracks 1 to 5 and ``-w 2x3`` takes disc 2
-        track 3. A song has no parts and no air date, so it answers to its disc-and-track key only.
+        track 3. A song with a position answers to that number instead of its disc and track.
         """
-        return f"{self.disc}x{self.track}" in wanted
+        return "{}x{}".format(*self.listing_number) in wanted
 
     def build_template_context(self, media_info: MediaInfo, show_service: bool = True) -> dict:
         """Build template context dictionary from MediaInfo."""
@@ -268,6 +301,12 @@ class Song(Title):
         return formatter.format(context)
 
 
+def release_song(songs: Sequence[Song]) -> Song | None:
+    """The first song when all have the same album and album artist, so its release facts are those of all songs."""
+    releases = {(song.album, getattr(song, "album_artist", None)) for song in songs}
+    return songs[0] if len(releases) == 1 else None
+
+
 class Music(SortedKeyList, ABC):
     """A grouped music release, such as an album, EP, single, compilation, or playlist."""
 
@@ -294,22 +333,22 @@ class Music(SortedKeyList, ABC):
             raise TypeError(f"Expected title to be a str, not {title!r}")
         if artist is not None and not isinstance(artist, str):
             raise TypeError(f"Expected artist to be a str, not {artist!r}")
-        if year is not None and not isinstance(year, int):
-            raise TypeError(f"Expected year to be an int, not {year!r}")
-        if total_tracks is not None and not isinstance(total_tracks, int):
-            raise TypeError(f"Expected total_tracks to be an int, not {total_tracks!r}")
-        if total_discs is not None and not isinstance(total_discs, int):
-            raise TypeError(f"Expected total_discs to be an int, not {total_discs!r}")
+        for name, number in (
+            ("year", year),
+            ("total_tracks", total_tracks),
+            ("total_discs", total_discs),
+            ("total_duration", total_duration),
+        ):
+            if number is not None and (isinstance(number, bool) or not isinstance(number, int)):
+                raise TypeError(f"Expected {name} to be an int, not {number!r}")
         if artwork_url is not None and not isinstance(artwork_url, str):
             raise TypeError(f"Expected artwork_url to be a str, not {artwork_url!r}")
-        if total_duration is not None and not isinstance(total_duration, int):
-            raise TypeError(f"Expected total_duration to be an int, not {total_duration!r}")
         if owner is not None and not isinstance(owner, str):
             raise TypeError(f"Expected owner to be a str, not {owner!r}")
         if description is not None and not isinstance(description, str):
             raise TypeError(f"Expected description to be a str, not {description!r}")
 
-        super().__init__(iterable, key=lambda x: (x.album, x.disc, x.track, x.year or 0))
+        super().__init__(iterable, key=lambda x: (x.position or 0, x.album, x.disc, x.track, x.year or 0))
 
         kind = kind.strip().lower()
         if not kind:
@@ -337,11 +376,14 @@ class Music(SortedKeyList, ABC):
     def __str__(self) -> str:
         if not self:
             return super().__str__()
-        first_song = self[0]
-        artist = self.artist or getattr(first_song, "album_artist", None) or first_song.artist
-        title = self.title or first_song.album
-        year = self.year or first_song.year or "?"
-        return f"{artist} - {title} ({year})"
+        if song := release_song(self):
+            artist = self.artist or getattr(song, "album_artist", None) or song.artist
+            title = self.title or song.album
+            year = self.year or song.year or "?"
+            return f"{artist} - {title} ({year})"
+        name = " - ".join(str(fact) for fact in (self.artist, self.title) if fact)
+        line = f"{name} ({self.year})".strip() if self.year else name
+        return line or f"{len(self)} songs"
 
     def tree(self, verbose: bool = False) -> RenderableType:
         # verbose is the Titles_T contract; a release always renders its full tracklist
@@ -354,4 +396,4 @@ class Album(Music):
     """Backward-compatible collection name for album-style music releases."""
 
 
-__all__ = ("Song", "Music", "Album")
+__all__ = ("Song", "Music", "Album", "release_song")

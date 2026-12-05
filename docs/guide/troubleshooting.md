@@ -54,7 +54,7 @@ There are two independent ways to enable debug logging, and they do slightly dif
 
 ## The structured JSON debug log
 
-Beyond the console output, unshackle writes a structured log in [JSON Lines](https://jsonlines.org/) format: one complete JSON object per line. You can filter, examine, and analyse this file with standard tooling (`jq`, `grep`, a text editor). It is safe to attach to a bug report, because unshackle redacts it, unless `debug_requests` is on (see [Debugging HTTP traffic](#debug-requests)).
+Beyond the console output, unshackle writes a structured log in [JSON Lines](https://jsonlines.org/) format: one complete JSON object per line. You can filter, examine, and analyse this file with standard tooling (`jq`, `grep`, a text editor). It is safe to attach to a bug report, because unshackle redacts it.
 
 ### Where it is written
 
@@ -79,7 +79,7 @@ Every line is a self-contained JSON object. The first line of each log file reco
 
 Quote `unshackle_code_hash` in a bug report. It fingerprints the framework source you operate, so it tells us the exact code state even when you did not install from git. A hash that matches no release means that someone edited the source locally.
 
-Subsequent lines record the operations: service calls, DRM licence requests, vault lookups, downloader progress, and errors. Common fields include:
+Subsequent lines record the operations: service calls, DRM challenges and licences, vault lookups, downloader progress, and errors. Common fields include:
 
 | Field | Meaning |
 |---|---|
@@ -134,13 +134,13 @@ With `debug_keys: true`, the debug log stops masking content key fields. You can
 !!! warning "Keys are sensitive, turn this back off"
     `debug_keys` writes real content keys into the log file in cleartext. Only enable it while you diagnose a content key problem. Never share a log written with it on, and set it back to `false` when you are done. Note that `debug_keys` only affects the **JSON debug log file**. It does not change what the console prints.
 
-Fields that are *always* redacted regardless of `debug_keys` (anything whose name contains `password`, `token`, `secret`, `auth`, or `cookie`) stay masked, so credentials never leak even in a keys-on log. The `http_request` entries of [`debug_requests`](#debug-requests) are the exception.
+Fields that are *always* redacted regardless of `debug_keys` (anything whose name contains `password`, `token`, `secret`, `auth`, or `cookie`) stay masked, so credentials never leak even in a keys-on log.
 
 ---
 
 ## Debugging HTTP traffic with `debug_requests` { #debug-requests }
 
-`debug_requests` does two things: it keeps the HTTP library logs in the console, and it writes a record of each HTTP request to the JSON debug log.
+`debug_requests` does two things. It keeps the HTTP library logs in the console, and it writes a record of each HTTP request to the JSON debug log, with the request and response bodies as files in a separate folder.
 
 ### HTTP library logs in the console
 
@@ -163,42 +163,59 @@ With `debug_requests: true`, unshackle leaves those libraries at `DEBUG` level w
 
 ### Request records in the JSON debug log
 
-`debug_requests` is the one switch that writes request records to the [JSON debug log](#the-structured-json-debug-log). With `debug_requests: true` and the JSON debug log on (`-d` or `debug: true`), unshackle writes one `http_request` entry for each HTTP attempt. With `debug_requests: false`, the default, a `-d` run writes no `http_request` entry. A request that unshackle retries gives one entry for each attempt. A redirect gives one entry for each hop.
+`debug_requests` is the one switch that writes request records. With `debug_requests: true` and the JSON debug log on (`-d` or `debug: true`), unshackle writes one `http_request` entry to the [JSON debug log](#the-structured-json-debug-log) for each HTTP attempt, and the bodies to files in a separate [body folder](#the-body-folder). With `debug_requests: false`, the default, a `-d` run writes no `http_request` entry and no body folder. A request that unshackle retries gives one entry for each attempt. A redirect gives one entry for each hop.
+
+An `http_request` entry has no body, only the name of its body file, and unshackle redacts it like each other entry of the JSON debug log (see [What gets redacted](#what-gets-redacted)). A secret query value such as `access_token=SECRET` becomes `access_token=***`. The host and the path stay readable.
 
 | Field | Content |
 |-------|---------|
 | `request.method` | The HTTP method. |
 | `request.host` | The host name and port, with no scheme and no user name or password. |
-| `request.path` | The URL path, as sent. |
-| `request.query` | The query string, as sent. |
+| `request.path` | The URL path. |
+| `request.query` | The query string, with the secret values masked. |
 | `request.attempt` | The attempt number, from 1. |
-| `request.body` | The body of a JSON, form, XML or `text/*` request, as sent. A JSON body is an object. A binary body is not recorded. |
+| `request.body_file` | The name of the file in the body folder that holds the request body. |
 | `response.status` | The HTTP status, or `null` when no response came back. |
-| `response.size` | The `Content-Length` of the response. When the server sent none, the length of the recorded body, else `null`. |
-| `response.body` | The text response body, as received. A JSON body is a JSON object, so `jq` can query it. Other text is a string. |
-| `response.body_size` | The full size of the decoded body in bytes, when unshackle cut it to `debug_requests_body_limit`. `response.size` is the size on the wire, which can be compressed. |
-| `response.body_error` | The failure, when unshackle could not read the body. |
-| `response.body_cut` | `true` when unshackle cut the body. A cut JSON body is a string. |
+| `response.size` | The `Content-Length` of the response. When the server sent none, the length of the body that unshackle read, else `null`. |
+| `response.body_file` | The name of the file in the body folder that holds the response body. |
+| `response.body_error` | The failure, when unshackle could not read the body. `request.body_error` is the same for a request body. |
+| `body_size`, `body_cut` | In `request` or `response`: the full size of the body in bytes and `true`, when unshackle cut its file to `debug_requests_body_limit`. |
 | `duration_ms` | The time from the start of the attempt to the response headers. |
 | `failure` | The failure, without the URL, for an attempt that raised. |
 
-unshackle records the body of a JSON, XML or `text/*` response. It records no body for a manifest (MPD, M3U8 or ISM, by its content type, or by the suffix of the request path when the response is not JSON), a binary content type, an event stream, a request sent with `stream=True`, or a server process. A request body is recorded by the same rule, by the request `Content-Type`; a form body counts as text. The entries contain no headers. Core writes no entry for the media requests that it makes. These are the segment and range-probe requests of a track download, and the init segment, index and probe reads before it. A range read that service code makes still writes an entry. Playlist and manifest fetches write an entry.
+The redaction finds a secret query value by the name of its parameter. An id or a token inside the URL path stays in the entry, and so does the value of a query parameter with a name that the redaction does not know.
+
+Core writes no entry for the media requests that it makes. These are the segment and range-probe requests of a track download, and the init segment, index and probe reads before it. A range read that service code makes still writes an entry. Playlist and manifest fetches write an entry.
 
 ```console
 jq 'select(.operation == "http_request") | [.request.method, .request.host, .request.path, .response.status]' \
-  unshackle_debug_EXAMPLE_20260703-142530.jsonl
-jq 'select(.operation == "http_request" and .request.path == "/v1/titles") | .response.body' \
   unshackle_debug_EXAMPLE_20260703-142530.jsonl
 ```
 
 The record covers the HTTP sessions that unshackle builds: the session from the service's `get_session()`, the import and `--remote` sessions, and the sessions of core helpers. A separate `requests.Session` that service code makes itself writes no entry.
 
-On a `serve` server, the entries for the requests of a service stay on the server, with no body. A download job whose `dl` run has the JSON debug log on writes them to that log. A remote session writes none, because `serve` opens no JSON debug log for it. unshackle never sends them to a remote client: not in the remote session log, the remote session channel, an API reply or an error. A remote client with its own `debug_requests: true` records its own requests to the server, with the response bodies, in its own JSON debug log.
-
 On an HTTP session of the `requests` library, `urllib3` retries inside one send. The attempts before the last then have no `duration_ms` and no `response.size`. A request that fails after all its retries gives one entry for the last failure, with `request.attempt` set to `null`.
 
-!!! danger "A request record holds secrets"
-    unshackle writes the `http_request` entries as received. It masks only the local folder prefixes (`redact_paths`). With `debug_requests` on, the JSONL file holds tokens, passwords, cookies, content keys and account data, in the path, the query and the body. `debug_keys` does not apply to these entries. Keep the file on your computer. Never attach it to a report.
+### The body folder
+
+unshackle writes each body that it records to its own file, in a folder beside the JSON debug log. The folder has the name of the log without `.jsonl`, for example `unshackle_debug_EXAMPLE_20260703-142530/`. unshackle makes the folder at the first body, so a run that records no body has no folder. A file holds the bytes as sent or as received, with no change.
+
+The name of a file has these parts, in this order:
+
+1. A sequence number of four digits, in the order that unshackle records the requests.
+2. The HTTP method.
+3. The host, and the last segment of the URL path without its extension.
+4. `request` for a request body. The response body of the same request has the same number.
+5. An extension from the content type: `.json`, `.xml`, `.js`, `.txt`, `.html`, `.png`. A manifest with an `.mpd` or `.m3u8` path, or a DASH or HLS content type, keeps `.mpd` or `.m3u8`. An unknown type has `.bin`.
+
+For example, `0003_POST_api.example.com_login_request.json` and `0003_POST_api.example.com_login.json`. unshackle keeps only letters, digits, `.`, `_` and `-` from the host and the path, and it limits their length, so each name is valid on Windows and each file stays in the folder.
+
+unshackle writes a file for each recorded response, whatever its type: JSON, JSONP, XML, HTML, a manifest, or binary data such as a licence reply or an image. It writes no file for a response with no body, an event stream, a request sent with `stream=True`, or a server process. A request body gets a file when it is JSON, a form, text or bytes. A multipart, file or iterator body gets no file. Neither the log nor the folder contains headers.
+
+On a `serve` server, the entries for the requests of a service stay on the server, and the server writes no body folder. A download job whose `dl` run has the JSON debug log on writes the entries to that log. A remote session writes none, because `serve` opens no JSON debug log for it. unshackle never sends them to a remote client: not in the remote session log, the remote session channel, an API reply or an error. A remote client with its own `debug_requests: true` records its own requests to the server in its own JSON debug log, and their bodies in its own body folder.
+
+!!! danger "The body folder holds secrets"
+    unshackle writes the body files as sent and received, with no redaction. They hold the passwords, tokens, cookies, content keys and account data of each request and reply. `debug_keys` does not apply to them. Keep the body folder on your computer. Never attach it to a report.
 
 ---
 
@@ -210,15 +227,13 @@ unshackle redacts logged strings so that debug output is safe to share. It appli
 - **URLs**: unshackle collapses every `http(s)` URL to `redacted`. It keeps only the file extension, so a manifest still shows as `redacted.mpd` and a segment as `redacted.m4s`. This hides the CDN, manifest, segment, and licence-server locations, but keeps the *type* of resource.
 - **Local paths**: unshackle replaces install-root, virtualenv, and home-directory prefixes with tokens, so your username and machine layout do not appear in logs.
 
-The [`http_request` entries](#debug-requests) of `debug_requests` get only the local path pass. Their secrets, URLs and bodies stay as received.
-
 The `redact_paths` config key controls path redaction, and it is **on by default**:
 
 ```yaml
 redact_paths: true   # default - mask local base directories in logged paths
 ```
 
-Set `redact_paths: false` if you debug a path problem locally and want to see full, unmasked paths in the console and logs. unshackle always applies secret and URL redaction in the JSON debug log, except in the `http_request` entries, and this toggle does not change that.
+Set `redact_paths: false` if you debug a path problem locally and want to see full, unmasked paths in the console and logs. unshackle always applies secret and URL redaction in the JSON debug log, and this toggle does not change that.
 
 ---
 
@@ -294,10 +309,19 @@ Each command reports how many files it removed and how much space it freed, then
     **Inspect:** enable `debug_keys` and operate unshackle with `-d`. Then examine the JSON debug log's `drm_*` and `vault_*` operations to see which content keys unshackle fetched, and from where. Also make sure that shaka-packager (or `mp4decrypt`) shows a sane version in the `download_init` binary-versions entry. See [DRM & CDM](drm-and-cdm.md).
 
 !!! example "A vault served a wrong content key"
-    **Symptom:** a warning names a content key and the vault it came from, either `was bad, trying other vaults` (the decode check failed) or `is flagged bad, skipping` (an earlier run flagged it). The download stops with `The content key from the vault did not decrypt the track; run again`, `was bad and no other source has the key`, or `No vault or CDM produced a content key that decrypts the track` when no source is left to try.
+    **Symptom:** a warning names a content key and the vault it came from, either `was bad, trying other vaults` (the decode check failed) or `is flagged bad, skipping` (an earlier run flagged it). The download stops with `The content key from the vault did not decrypt the track; run again`, `was bad and no other source has the key`, or `No vault or CDM produced a content key that decrypts the track` when no source is left to try. If the licence returns the same content key that the check flagged, unshackle keeps the key and the download continues. The warning `Licence returned the same content key for KID <kid>, keeping it` then shows that the decode check failed for a different cause.
 
     **Inspect:** while it decrypts a track whose content key came from a vault, unshackle keeps the ciphertext as a `.enc` sibling of the track file in the temp directory, and removes it afterwards; a leftover one is from a killed run and is safe to delete. Read the `bad_keys` table of your local SQLite vault to see which pairs are flagged and which vault each came from. See [Wrong keys from a poisoned vault](vaults.md#wrong-keys-from-a-poisoned-vault).
 
+!!! example "A FairPlay-only track stops after its licence"
+    **Symptom:** the download of a FairPlay-only track stops with `No content key for KID <kid> of track <id>`, `No Content Key for KID <kid> was returned by the server CDM`, or `The licence content key of KID <kid> does not decrypt track <id>`, and unshackle keeps no output file.
+
+    **Inspect:** the licence server gave no content key for a key ID of the init segments, or gave a PlayReady or Widevine content key that is not the FairPlay one. unshackle flags a content key that does not decode. The next licence of that key ID clears the flag, so each run licenses and checks the key again. Operate unshackle with `-d` and read the `Key check on` debug line for the result of each window. See [DRM & CDM](drm-and-cdm.md).
+
+!!! example "A plugin DRM track stops after its decryption"
+    **Symptom:** the download of a track of a DRM plugin stops with `The <label> content key of KID <kid> does not decrypt track <id>`, and unshackle keeps no output file.
+
+    **Inspect:** FFmpeg could not decode the decrypted track. The content key is wrong, or the platform changed its format and the plugin decrypter no longer fits it. unshackle flags the pair in the local vaults and does not copy it to another vault. Read the README of the plugin for its other decrypter. See [DRM plugins](drm-and-cdm.md#drm-plugins).
 !!! example "A network request fails at the connection or TLS layer"
     **Symptom:** timeouts, connection resets, or handshake errors, and unshackle's own logs do not give the full cause.
 
@@ -320,7 +344,7 @@ Each command reports how many files it removed and how much space it freed, then
 !!! example "The wrong titles/metadata keep coming back"
     **Symptom:** a service returns outdated titles even after the source changed.
 
-    **Inspect:** the title cache is likely serving stale data. Clear it with `unshackle env clear cache <SERVICE>`, or bypass it for one run using the `dl` no-cache / reset-cache options (see [Downloading](downloading.md) and the [CLI Reference](cli-reference.md#dl)).
+    **Inspect:** the title cache is likely serving stale data. Clear it with `unshackle env clear cache <SERVICE>`, or bypass it for one run using the `dl` no-cache / reset-cache options (see the [CLI Reference](cli-reference.md#concurrency-caching-listing)).
 
 !!! example "A config value doesn't seem to apply"
     **Symptom:** a setting you edited has no effect.
@@ -331,39 +355,6 @@ Each command reports how many files it removed and how much space it freed, then
 
 ## Why is my config not being picked up?
 
-unshackle loads the **first** `unshackle.yaml` it finds, in this order:
+unshackle loads the **first** `unshackle.yaml` it finds, in the order that [Where the config file lives](../getting-started/configuration-file.md#where-the-config-file-lives) gives.
 
-1. `unshackle.yaml` inside the package's namespace directory.
-2. `unshackle.yaml` in the parent of that directory.
-3. `unshackle.yaml` in your OS user-config directory: on Linux `~/.config/unshackle/unshackle.yaml`, on Windows `%LOCALAPPDATA%\unshackle\unshackle.yaml`, on macOS `~/Library/Application Support/unshackle/unshackle.yaml`.
-
-If you have config in more than one of these, an earlier one wins and unshackle silently ignores your edits to a later file. `unshackle env info` prints the path it loaded (or, if none exists, shows all three candidate locations so you can make the file correctly). See [Configuration](cli-reference.md#cfg) for editing values with the `cfg` command.
-
----
-
-!!! note "Developer note: structured logging in code"
-    Service and command code sends entries through the shared `log_event(...)` helper (and the `timed_operation(...)` context manager for timing a block) from `unshackle.core.utilities`. These are no-ops when you disable debug logging, so they are always safe to leave in place. When you add a new feature, call `log_event("my_feature_event", message="...", context={...})`. Do not write the "is the logger enabled?" guard again. unshackle does the redaction and the JSON-serialisation for you, and redacts any field whose name looks like a content key, a secret, or a token. Content keys only appear when the run has `debug_keys` enabled.
-
-### Logging conventions when adding entries
-
-The debug log is tuned for **developers troubleshooting pipeline flow** (maximum signal, minimum noise), not for end users. A few conventions keep it that way. The `log_event` signature does not enforce them, so they are easy to miss and worth stating explicitly.
-
-!!! tip "Log levels are a flow skeleton, not just severity"
-    Treat `level` as structure, not decoration. Send exactly **one `INFO` milestone per pipeline stage** so that `jq 'select(.level=="INFO")'` reads back the whole end-to-end flow of a run. Everything internal goes to `DEBUG`. Failures go to `ERROR`. A sparse `INFO` is the whole point. It is the line a developer skims first to see where a run got to before it broke.
-
-    ```console
-    # Read the pipeline's high-level flow, one line per stage
-    jq 'select(.level == "INFO")' unshackle_debug_EXAMPLE_20260703-142530.jsonl
-    ```
-
-!!! warning "No request bodies and no raw dumps"
-    A `log_event` entry never holds a request body or a raw dump: no full `Tracks` object, no MPD/manifest body and no response payload. Only `debug_requests` records request and response bodies, in its `http_request` entries. Log only **counts, ids, sizes, and `safe_display_url(url)`**. This keeps the log low-noise and prevents leaking title or manifest data into the file *before* redaction even runs. Redaction is a backstop, not a licence to dump raw objects.
-
-!!! note "Operation names: `<area>_<event>`, no registry"
-    Operation names are plain lowercase strings that follow an `<area>_<event>` convention: `manifest_dash_parse`, `drm_decrypt`, `vault_get_key`, `tool_run`. We write them inline at each call site on purpose. There is **no central registry or enum**. Do not look for one, and do not make one. The absence is a deliberate design choice, not an omission.
-
-!!! note "Message reads alone; data lives in fields"
-    Give every entry a single-sentence `message` that stands on its own. Put all structured data (`context`, counts, ids, `duration_ms`) in **fields**, not in the prose. This separation lets the log be both human-scannable and machine-filterable. A message like `"Parsed DASH manifest"` with `context={"video": 4, "audio": 2}` beats `"Parsed manifest with 4 video and 2 audio tracks"`.
-
-!!! tip "Let tool runs log themselves"
-    For external-tool calls (FFmpeg, mkvmerge, `dovi_tool`, and friends), route through `run_step` / `run_tool` / `ffprobe`, which auto-emit a `tool_run` entry capturing the binary's version, return code, and duration consistently. `run_tool` also raises `ToolFailed`, whose message names the tool, the exit code and the last lines the tool wrote. Only fall back to calling `log_tool_run` manually for a direct `subprocess.run` you genuinely cannot route through those helpers. Auto-logging is the preferred path precisely because it captures those fields the same way every time.
+If you have config in more than one of those locations, an earlier one wins and unshackle silently ignores your edits to a later file. `unshackle env info` prints the path it loaded (or, if none exists, shows every candidate location so you can make the file correctly). See [Configuration](cli-reference.md#cfg) for editing values with the `cfg` command.

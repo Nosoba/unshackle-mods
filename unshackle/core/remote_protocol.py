@@ -8,6 +8,7 @@ older peer.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 from enum import Enum, StrEnum
 from typing import Any, NotRequired, TypedDict, TypeVar
@@ -120,11 +121,27 @@ class ClientInfo(TypedDict):
     argv: str
 
 
+DEVICE_FACT_TYPES = (str, int, float, bool, type(None))
+
+
+def is_preference(value: Any) -> bool:
+    """True for a value that a remote client sends in its ``preferences`` block: a string, a number or a boolean."""
+    return isinstance(value, (str, int, bool)) or (isinstance(value, float) and math.isfinite(value))
+
+
+class ClientPlugin(TypedDict, total=False):
+    """A DRM plugin of a remote client: its version, and the facts of the plugin device the client licenses with."""
+
+    version: str
+    device: dict[str, Any]
+
+
 class SessionCreate(ClientLogin, total=False):
     """The body of a remote session creation."""
 
     service: str
     title_id: str
+    session_id: str
     profile: str
     service_params: dict[str, Any]
     season: Any
@@ -148,6 +165,7 @@ class SessionCreate(ClientLogin, total=False):
     best_available: bool
     generate_dv: bool
     dl_params: dict[str, Any]
+    plugins: dict[str, ClientPlugin]
     client: ClientInfo
 
 
@@ -277,6 +295,7 @@ class TracksReply(TypedDict, total=False):
     server_cdm: bool | None
     server_cdm_type: str
     sample_decrypt_tracks: list[str]
+    fairplay_bridge: bool
 
 
 class SegmentsRequest(TypedDict):
@@ -312,11 +331,14 @@ class LicenseReply(TypedDict, total=False):
     ``keys`` maps KID to content key for one ``track_id``, and track id to that map for ``track_ids``. A capped
     track gets no content keys: ``capped_tracks`` holds its refusal details, ``reason`` and ``max_height``.
     ``file_keys`` maps track id to the content key the server licensed for a track's whole-file cipher.
+    ``bridge_kids`` maps the id of a FairPlay-only track that the server licensed through the bridge to the KIDs of
+    its init segments.
     """
 
     license: str | None
     keys: dict[str, Any]
     file_keys: dict[str, str]
+    bridge_kids: dict[str, list[str]]
     vault_keys: list[str]
     clear_tracks: list[str]
     drm_type: str
@@ -365,10 +387,11 @@ class LogsReply(TypedDict):
 
 
 class TitlesReply(TypedDict):
-    """The titles of a remote session, each in the form of ``core.wire``."""
+    """The titles of a remote session, each in the form of ``core.wire``; ``collection`` only for a music collection."""
 
     session_id: str
     titles: list[dict[str, Any]]
+    collection: NotRequired[dict[str, Any]]
 
 
 class SessionClosed(TypedDict, total=False):

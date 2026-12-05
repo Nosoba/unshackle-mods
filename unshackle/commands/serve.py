@@ -44,7 +44,7 @@ from unshackle.core.api.stats import (
 from unshackle.core.config import Config, config
 from unshackle.core.console import console
 from unshackle.core.constants import HTTP_LOGGERS, context_settings
-from unshackle.core.downloaders import format_speed, parse_speed_limit, set_speed_limit
+from unshackle.core.downloaders import format_speed, parse_speed_limit
 from unshackle.core.remote_protocol import HEALTH_ROUTE
 
 
@@ -58,16 +58,33 @@ class _MaskAccessKey(logging.Filter):
 
 
 def _install_session_store(app: web.Application) -> None:
-    """Start the remote session store's idle sweep with the app and close the store on cleanup."""
+    """Start the remote session store's idle sweep with the app and close the store on cleanup.
+
+    aiohttp raises on each SIGTERM, and a second one would end the cleanup before it closes the store. After its cleanup
+    it restores the default action, and so does the exit of Python for each Python handler: one more SIGTERM would then
+    kill a server that has ended well. A loop on Windows takes no handler.
+    """
     from unshackle.core.api.session_store import get_session_store
 
     session_store = get_session_store()
+    stopping = False
+
+    def stop_once() -> None:
+        nonlocal stopping
+        if not stopping:
+            stopping = True
+            raise web.GracefulExit
 
     async def start(_app: web.Application) -> None:
+        with suppress(NotImplementedError):
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop_once)
         await session_store.start_cleanup_loop()
 
     async def stop(_app: web.Application) -> None:
         await session_store.close()
+        if stopping:
+            asyncio.get_running_loop().remove_signal_handler(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
     app.on_startup.append(start)
     app.on_cleanup.append(stop)
@@ -285,7 +302,6 @@ def reload_config(app: web.Application, *, no_key: bool, serve_widevine: bool, s
     if playready_app := app.get("playready_app"):
         playready_app["config"]["users"] = playready_config["users"]
         playready_app["config"]["devices"] = _device_map(playready_config["devices"])
-    set_speed_limit(parse_speed_limit(serve.get("global_speed_limit")), lock=True)
     log.info(
         "Config reloaded: "
         f"keys added {sorted(key_id(k) for k in new_users - old_users)}, "
@@ -348,7 +364,7 @@ def _install_config_reload(app: web.Application, *, no_key: bool, serve_widevine
     "--remote-only",
     is_flag=True,
     default=False,
-    help="Only expose remote service session endpoints (health, services, search, session).",
+    help="Only expose the remote session routes (health, services, search, session, tunnel).",
 )
 @click.option(
     "-q",
@@ -475,14 +491,13 @@ def serve(
         stats.mode = "remote_only" if remote_only else "api_only" if api_only else "cdm_only" if cdm_only else "full"
         dashboard = bool(dashboard_key())
         if dashboard:
-            log.info(f"Developer dashboard endpoints available at http://{host}:{port}/api/dashboard/")
+            log.info(f"Server dashboard endpoints available at http://{host}:{port}/api/dashboard/")
         elif quiet:
-            log.info("Developer dashboard disabled: set serve.dashboard.key in unshackle.yaml to enable it")
+            log.info("Server dashboard disabled: set serve.dashboard.key in unshackle.yaml to enable it")
 
         if not cdm_only:
             global_speed_limit = parse_speed_limit(config.serve.get("global_speed_limit"))
             if global_speed_limit:
-                set_speed_limit(global_speed_limit, lock=True)
                 log.info(f"Global speed limit: {format_speed(global_speed_limit)} (split evenly across job slots)")
 
             global_services = config.serve.get("services")

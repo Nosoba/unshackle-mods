@@ -11,19 +11,24 @@ from __future__ import annotations
 import asyncio
 import builtins
 import contextlib
+import hmac
 import logging
+import time
 import uuid
 from collections import Counter, deque
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
+from unshackle.core.api.client_presence import ClientPresence
+from unshackle.core.api.errors import APIError
 from unshackle.core.api.events import bus
 from unshackle.core.api.input_bridge import AUTH_INPUT_TIMEOUT, InputBridge
 from unshackle.core.api.sanitize import sanitize_log
 from unshackle.core.api.session_channel import SessionChannel, drain_message
 from unshackle.core.config import config
-from unshackle.core.remote_protocol import AuthStatus, LicensingMode, Licensor
+from unshackle.core.remote_protocol import APIErrorCode, AuthStatus, ClientPlugin, LicensingMode, Licensor
 from unshackle.core.tracks import Track, Tracks
 
 if TYPE_CHECKING:
@@ -33,8 +38,17 @@ log = logging.getLogger("api.session")
 NO_DEVICE = LicensingMode(Licensor.NO_DEVICE)
 
 LOGIN_WAIT = 5.0
+SWEEP_INTERVAL = 5.0
 
 DRAIN_WARNING = "This server restarts for an update after the open downloads finish; this download continues"
+
+
+def session_not_found(session_id: str) -> APIError:
+    return APIError(
+        APIErrorCode.SESSION_NOT_FOUND,
+        f"Session not found or expired: {session_id}",
+        details={"session_id": session_id},
+    )
 
 
 @dataclass
@@ -64,11 +78,14 @@ class SessionEntry:
     input_bridge: InputBridge | None = None
     log_buffer: Any | None = None  # SessionLogBuffer mirroring the service's self.log
     channel: SessionChannel = field(default_factory=SessionChannel, repr=False, compare=False)
+    presence: ClientPresence = field(default_factory=ClientPresence, repr=False, compare=False)
     auth_error: str | None = None
     client: dict[str, Any] = field(default_factory=dict)  # version/argv/platform the client reported
+    client_plugins: dict[str, ClientPlugin] | None = None  # None: a client too old to list its DRM plugins
     actions: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=500))
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     last_accessed: datetime = field(default_factory=lambda: datetime.now(UTC))
+    idle_since: float = field(default_factory=time.monotonic)  # expiry reads no wall clock, which can step
 
     def __post_init__(self) -> None:
         if self.input_bridge is not None:
@@ -87,16 +104,39 @@ class SessionEntry:
         self.tracks.update(title_tracks)
         self.tracks_by_title[title_id] = title_tracks
 
+    @contextlib.asynccontextmanager
+    async def work(self) -> AsyncIterator[None]:
+        """Hold the lock for service work. A request that waited for it until the remote session ended is refused.
+
+        So is one that waited on the client until then, even when the service has an answer without the client's:
+        the refusal makes a client that is still there open a new remote session.
+        """
+        async with self.lock:
+            if self.channel.ended:
+                raise session_not_found(self.session_id)
+            try:
+                yield
+            except (Exception, SystemExit):
+                if not (self.input_bridge and self.input_bridge.cut):
+                    raise
+            if self.input_bridge and self.input_bridge.cut:
+                raise session_not_found(self.session_id) from None
+
     def touch(self) -> None:
-        """Update last_accessed timestamp."""
+        """Update last_accessed timestamp and restart the idle time."""
         self.last_accessed = datetime.now(UTC)
+        self.idle_since = time.monotonic()
+
+    @property
+    def idle_seconds(self) -> float:
+        return time.monotonic() - self.idle_since
 
     @property
     def in_use(self) -> bool:
         """True while a request holds the lock for service work, or the client holds its remote session channel open.
 
-        The store does not expire such a remote session. A request can run for longer than the TTL, and expiry
-        would remove the cache directory that the worker thread still writes to.
+        Idle time does not expire such a remote session: a request can run for longer than the TTL, and the worker
+        thread still writes to the cache directory. Only a client that is gone ends it.
         """
         return self.lock.locked() or self.channel.attached
 
@@ -137,8 +177,39 @@ class SessionEntry:
             "created_ts": self.created_at.timestamp(),
             "last_accessed_ts": self.last_accessed.timestamp(),
             "age_seconds": int((now - self.created_at).total_seconds()),
-            "idle_seconds": int((now - self.last_accessed).total_seconds()),
+            "idle_seconds": int(self.idle_seconds),
         }
+
+
+def holds(held: SessionEntry | PendingCreate, owner_key: str, creator_ip: str | None) -> bool:
+    """Whether a remote session or its create belongs to this API key and, when it knows one, this address."""
+    if held.creator_ip and held.creator_ip != creator_ip:
+        return False
+    return held.owner_key is None or hmac.compare_digest(held.owner_key.encode(), owner_key.encode())
+
+
+@dataclass(eq=False)
+class PendingCreate:
+    """A remote session creation that its handler still works on, under the id that the session will have."""
+
+    session_id: str
+    service_tag: str
+    owner_key: str = field(repr=False)
+    creator_ip: str | None
+    named: bool = False
+    ended: bool = False
+
+    def require_live(self) -> None:
+        """Raise when a DELETE or a newer create of the same id ended it."""
+        if self.ended:
+            self.refuse()
+
+    def refuse(self) -> NoReturn:
+        raise APIError(
+            APIErrorCode.SESSION_NOT_FOUND,
+            f"The client ended the remote session during its creation: {self.session_id}",
+            details={"session_id": self.session_id},
+        )
 
 
 def _schedule_pending_reload(service_tag: str) -> None:
@@ -165,6 +236,7 @@ class SessionStore:
 
     def __init__(self) -> None:
         self._sessions: dict[str, SessionEntry] = {}
+        self._pending: dict[str, PendingCreate] = {}
         self._lock = asyncio.Lock()
         self._cleanup_task: asyncio.Task | None = None
         self._logins: set[asyncio.Task[None]] = set()
@@ -185,6 +257,43 @@ class SessionStore:
         limit = config.serve.get("max_sessions", 100)
         return limit if isinstance(limit, int) and limit > 0 else None
 
+    @contextlib.asynccontextmanager
+    async def creating(self, pending: PendingCreate) -> AsyncIterator[None]:
+        """Hold a remote session id for one client while its create handler works, so that a DELETE can end the create.
+
+        This ends an earlier create of the same client under the id, and refuses the id of another API key or address.
+        """
+        session_id = pending.session_id
+        async with self._lock:
+            earlier = self._pending.get(session_id)
+            for held in (earlier, self._sessions.get(session_id)):
+                if held is not None and not holds(held, pending.owner_key, pending.creator_ip):
+                    raise APIError(APIErrorCode.FORBIDDEN, "Session access denied")
+            if earlier is not None:
+                earlier.require_live()
+                earlier.ended = True
+            self._pending[session_id] = pending
+        try:
+            yield
+        finally:
+            if self._pending.get(session_id) is pending:
+                del self._pending[session_id]
+                _schedule_pending_reload(pending.service_tag)
+
+    @property
+    def pending_services(self) -> set[str]:
+        """The tags whose service a create handler builds now."""
+        return {pending.service_tag for pending in self._pending.values()}
+
+    def end_pending(self, session_id: str, owner_key: str, creator_ip: str | None) -> bool:
+        """End the create that this client has in progress under the id. False when it has none."""
+        pending = self._pending.get(session_id)
+        if pending is None or not holds(pending, owner_key, creator_ip):
+            return False
+        pending.ended = True
+        log.info(f"Ended the creation of session {sanitize_log(session_id)}")
+        return True
+
     async def create(
         self,
         service_tag: str,
@@ -201,10 +310,20 @@ class SessionStore:
         client: dict[str, Any] | None = None,
         input_bridge: InputBridge | None = None,
         log_buffer: Any | None = None,
+        pending: PendingCreate | None = None,
+        client_plugins: dict[str, ClientPlugin] | None = None,
     ) -> SessionEntry:
-        """Make a new remote session, complete with every field the dashboard shows, and announce it."""
-        evicted_tag: str | None = None
+        """Make a new remote session, complete with every field the dashboard shows, and announce it.
+
+        It replaces the remote session that the client has under the id of ``pending``, and raises when that has ended.
+        """
+        ended_tags: list[str | None] = []
         async with self._lock:
+            if pending is not None:
+                pending.require_live()
+                session_id = pending.session_id
+                if replaced := self._sessions.get(session_id):
+                    ended_tags.append(self._retire(replaced, "closed"))
             max_sessions = self.max_sessions
             if max_sessions is not None and len(self._sessions) >= max_sessions:
                 sessions = self._sessions
@@ -214,7 +333,7 @@ class SessionStore:
                     key=lambda k: (sessions[k].in_use, -held[sessions[k].owner_key], sessions[k].last_accessed),
                 )
                 log.warning(f"Max sessions reached ({max_sessions}), evicting oldest of the busiest key: {oldest_id}")
-                evicted_tag = self._retire(sessions[oldest_id], "evicted")
+                ended_tags.append(self._retire(sessions[oldest_id], "evicted"))
 
             session_id = session_id or str(uuid.uuid4())
             entry = SessionEntry(
@@ -229,13 +348,15 @@ class SessionStore:
                 licensing=licensing,
                 client_auth=client_auth,
                 client=client or {},
+                client_plugins=client_plugins,
                 input_bridge=input_bridge,
                 log_buffer=log_buffer,
+                presence=ClientPresence(named=pending is not None and pending.named),
             )
             self._sessions[session_id] = entry
             _publish("create", entry)
             log.info(f"Created session {sanitize_log(session_id)} for service {sanitize_log(service_tag)}")
-        await self.remove_cache_dirs([evicted_tag])
+        await self.remove_cache_dirs(ended_tags)
         return entry
 
     async def get(self, session_id: str) -> SessionEntry | None:
@@ -245,13 +366,10 @@ class SessionStore:
             if entry is None:
                 return None
 
-            now = datetime.now(UTC)
-            if not self._expired(entry, now):
+            if not self._expired(entry):
                 entry.touch()
                 return entry
-            elapsed = (now - entry.last_accessed).total_seconds()
-            limit = self._idle_limit(entry)
-            log.info(f"Session {sanitize_log(session_id)} expired (elapsed={elapsed:.0f}s, ttl={limit:.0f}s)")
+            log.info(f"Session {sanitize_log(session_id)} expired (elapsed={entry.idle_seconds:.0f}s)")
             cache_tag = self._retire(entry, "expired")
         await self.remove_cache_dirs([cache_tag])
         return None
@@ -278,8 +396,7 @@ class SessionStore:
     async def cleanup_expired(self) -> int:
         """Remove all expired sessions. Returns count of removed sessions."""
         async with self._lock:
-            now = datetime.now(UTC)
-            expired = [entry for entry in self._sessions.values() if self._expired(entry, now)]
+            expired = [entry for entry in self._sessions.values() if self._expired(entry)]
             cache_tags = [self._retire(entry, "expired") for entry in expired]
             if expired:
                 log.info(f"Cleaned up {len(expired)} expired sessions")
@@ -290,9 +407,11 @@ class SessionStore:
         """The idle limit of a remote session: the TTL, or max(TTL, AUTH_INPUT_TIMEOUT) while its login runs."""
         return max(self.ttl, AUTH_INPUT_TIMEOUT) if entry.auth_status == AuthStatus.AUTHENTICATING else self.ttl
 
-    def _expired(self, entry: SessionEntry, now: datetime) -> bool:
-        """The one expiry rule: no request holds the remote session and it is idle past its limit."""
-        return not entry.in_use and (now - entry.last_accessed).total_seconds() > self._idle_limit(entry)
+    def _expired(self, entry: SessionEntry) -> bool:
+        """The one expiry rule: the client is gone, or no request holds the remote session and it is idle too long."""
+        if entry.presence.gone(self.ttl):
+            return True
+        return not entry.in_use and entry.idle_seconds > self._idle_limit(entry)
 
     def _retire(self, entry: SessionEntry, reason: str | None) -> str | None:
         """End a remote session under the store lock and return its cache tag, for removal outside the lock.
@@ -302,13 +421,20 @@ class SessionStore:
         """
         del self._sessions[entry.session_id]
         entry.end()
+        if entry.cache_tag and entry.lock.locked():
+            self.track_login(asyncio.create_task(self._remove_cache_after_work(entry)))
         if reason is not None:
             _publish("delete", entry, reason)
             _schedule_pending_reload(entry.service_tag)
         return entry.cache_tag
 
+    async def _remove_cache_after_work(self, entry: SessionEntry) -> None:
+        """Remove the cache directory again after the service thread of a running request, which can still write it."""
+        async with entry.lock:
+            await self.remove_cache_dirs([entry.cache_tag])
+
     def track_login(self, task: asyncio.Task[None]) -> None:
-        """Hold a strong reference to a login task until it ends, so that close() can wait for it."""
+        """Hold a strong reference to a task that can outlive its remote session, so that close() can wait for it."""
         self._logins.add(task)
         task.add_done_callback(self._logins.discard)
 
@@ -319,7 +445,7 @@ class SessionStore:
 
         async def loop() -> None:
             while True:
-                await asyncio.sleep(60)
+                await asyncio.sleep(SWEEP_INTERVAL)
                 try:
                     await self.cleanup_expired()
                 except Exception:
@@ -329,10 +455,10 @@ class SessionStore:
         log.info("Session cleanup loop started")
 
     async def close(self) -> None:
-        """End every remote session at server shutdown, wait LOGIN_WAIT seconds for the running logins, stop the sweep.
+        """End every remote session at server shutdown, wait LOGIN_WAIT seconds for the running work, stop the sweep.
 
         A login thread can still write the remote session cache after its bridge ends. The store has forgotten
-        the session by then, so the login task of session_create_handler removes that cache directory again.
+        the session by then, so the login task of create_session removes that cache directory again.
         """
         async with self._lock:
             cache_tags = [self._retire(entry, None) for entry in list(self._sessions.values())]
@@ -377,8 +503,9 @@ class SessionStore:
 
     @staticmethod
     def publish_update(entry: SessionEntry) -> None:
-        """Tell dashboard listeners that a session's summary changed (titles or tracks loaded, auth settled)."""
-        _publish("update", entry)
+        """Tell dashboard listeners that the summary of an open remote session changed (titles or tracks loaded)."""
+        if not entry.channel.ended:
+            _publish("update", entry)
 
     def record_action(self, session_id: str, action: dict[str, Any]) -> None:
         """Append one request to the session's action log and tell dashboard listeners."""
@@ -421,9 +548,6 @@ session_store: SessionStore | None = None
 
 def refuse_while_draining() -> None:
     """Raise SERVER_DRAINING for a new session or job once the operator has started a drain."""
-    from unshackle.core.api.errors import APIError
-    from unshackle.core.remote_protocol import APIErrorCode
-
     if get_session_store().draining:
         raise APIError(
             APIErrorCode.SERVER_DRAINING,
