@@ -204,6 +204,10 @@ class Audio(Track):
         return False
 
     def __str__(self) -> str:
+        return self.line()
+
+    def line(self, resolution: bool = False) -> str:
+        """The track line of the listing; ``resolution`` adds the bit depth and sample rate."""
         bitrate_str = None
         if self.bitrate:
             bitrate_str = f"{self.bitrate // 1000} kb/s"
@@ -228,7 +232,7 @@ class Audio(Track):
                     ),
                     bitrate_str,
                     self.formatted_duration,
-                    self.resolution_label(self.bit_depth, self.sample_rate),
+                    self.resolution_label(self.bit_depth, self.sample_rate) if resolution else None,
                     self.get_track_name(),
                     ", ".join(self.edition) if self.edition else None,
                     self.note,

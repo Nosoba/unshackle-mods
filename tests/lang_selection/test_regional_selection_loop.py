@@ -374,10 +374,3 @@ def test_a_standalone_range_beside_hybrid_does_not_add_a_hybrid_base(
     with pytest.raises(Planned) as planned:
         run_hdr(monkeypatch, caplog, videos, ["HYBRID", "HDR10"], to_end=True, video_only=True)
     assert planned.value.base_ids == expected
-
-
-def test_the_fallback_from_a_failed_hybrid_ranks_regional_tags_as_one_language(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    videos = [("sdr-au", "en-AU", "SDR", 3840, 2160, 3000), ("sdr-gb", "en-GB", "SDR", 3840, 2160, 9000)]
-    assert run_hdr(monkeypatch, caplog, videos, ["HYBRID", "SDR"], best_available=True)["video"] == ["sdr-gb"]

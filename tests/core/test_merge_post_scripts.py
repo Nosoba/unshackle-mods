@@ -12,7 +12,6 @@ import logging
 import socket
 import subprocess
 from contextlib import nullcontext
-
 from types import SimpleNamespace
 
 import pytest
@@ -35,6 +34,7 @@ class Harness(dl):
 
 class FakeService:
     ANIME = False
+    METADATA_PROVIDER = None
     DAILY = False
     NO_SUBTITLES = False
     key_arrival = KeyArrival.CALLBACK
@@ -86,6 +86,9 @@ class FakeService:
 
     def get_chapters(self, title):
         return []
+
+    def fairplay_bridge(self):
+        return None
 
     def cache_identity(self):
         return CacheIdentity(None, None, None, None)
@@ -163,7 +166,7 @@ def offline_run(monkeypatch, tmp_path):
         command.get_cookie_jar = lambda *args: None
         command.get_credentials = lambda *args: None
         command.apply_romaji = lambda *args: None
-        command.wait_vault_writes = lambda: None
+        command.vaults = SimpleNamespace(wait_writes=lambda: None)
         command.attach_subtitle_fonts = lambda *args: (0, [])
         staged = []
         process_external_subtitle = command.process_external_subtitle

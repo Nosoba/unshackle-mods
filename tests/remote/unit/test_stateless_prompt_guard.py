@@ -15,7 +15,7 @@ import unshackle.core.console as console_module
 import unshackle.core.service as service_module
 from unshackle.core.api import download_worker, handlers
 from unshackle.core.api.errors import APIError, APIErrorCode, build_error_response
-from unshackle.core.api.input_bridge import AuthStatus, InputBridge, StatelessInputBridge
+from unshackle.core.api.input_bridge import AuthStatus, InputBridge, NoUserBridge, StatelessInputBridge
 from unshackle.core.search_result import SearchResult
 from unshackle.core.service import Service
 
@@ -115,8 +115,8 @@ def test_guard_rejects_without_waiting_or_exposing_prompt(monkeypatch, no_termin
     assert error.details == {"reason": "interactive_auth_required"}
     assert not error.retryable
     assert "Private account information" not in json.dumps(json.loads(build_error_response(error).body))
-    assert bridge.status is AuthStatus.FAILED
-    assert bridge.get_pending_prompt() is None
+    assert bridge.login_status is AuthStatus.FAILED
+    assert bridge.get_pending_ask() is None
 
 
 def test_stateless_attaches_guard_before_authentication(operation, services):
@@ -167,14 +167,15 @@ async def test_remote_bridge_still_relays_service_input():
         answer = pool.submit(service.request_input, PROMPT)
         try:
             for _ in range(200):
-                if bridge.get_pending_prompt() is not None:
+                ask = bridge.get_pending_ask()
+                if ask is not None:
                     break
                 await asyncio.sleep(0.01)
-            assert bridge.get_pending_prompt() == PROMPT
-            assert bridge.status is AuthStatus.PENDING_INPUT
+            assert ask is not None and ask.prompt == PROMPT
+            assert bridge.login_status is AuthStatus.AUTHENTICATING
             assert bridge.submit_response("123456")
             assert answer.result(timeout=2) == "123456"
-            assert bridge.status is AuthStatus.AUTHENTICATING
+            assert bridge.get_pending_ask() is None
         finally:
             bridge.cancel()
 
@@ -201,8 +202,8 @@ def test_remote_preflight_does_not_issue_or_answer_a_prompt():
     service = FakeService()
     service._input_bridge = bridge = InputBridge()
     assert service.ensure_input_supported() is None
-    assert bridge.status is AuthStatus.AUTHENTICATING
-    assert bridge.get_pending_prompt() is None
+    assert bridge.login_status is AuthStatus.AUTHENTICATING
+    assert bridge.get_pending_ask() is None
     assert not bridge.answered
     bridge.login_status = AuthStatus.AUTHENTICATED
     with pytest.raises(RuntimeError, match="after authentication"):
@@ -210,6 +211,15 @@ def test_remote_preflight_does_not_issue_or_answer_a_prompt():
     bridge.cancel()
     with pytest.raises(RuntimeError, match="cancelled"):
         service.ensure_input_supported()
+
+
+def test_detached_login_preflight_rejects_otp():
+    service = FakeService()
+    service._input_bridge = NoUserBridge()
+    with pytest.raises(RuntimeError) as raised:
+        service.authenticate(None, None)
+    assert raised.value.error_code is APIErrorCode.AUTH_FAILED
+    assert service.otp_requests == 0
 
 
 def test_download_worker_still_relays_service_input(monkeypatch):

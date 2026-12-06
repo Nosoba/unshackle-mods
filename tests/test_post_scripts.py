@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import re
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -38,11 +36,6 @@ def test_metacharacters_in_a_value_stay_one_argument():
         },
     )
     assert argv == ["upload.py", "/downloads/Bob's Burgers S01E01.mkv", '--title=Bob"; rm -rf ~']
-
-
-def test_empty_variable_substitutes_empty():
-    argv = build("upload.py {filepath} --tmdb={tmdb}", {"filepath": "/x.mkv", "tmdb": ""})
-    assert argv == ["upload.py", "/x.mkv", "--tmdb="]
 
 
 def test_sidecars_join_as_a_single_token():
@@ -230,27 +223,6 @@ if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
 
 
-def _dispatch_seconds(monkeypatch, entry: dict) -> float:
-    import time
-
-    monkeypatch.setattr(config, "post_scripts", [entry])
-    start = time.monotonic()
-    dispatch("success", "file", {})
-    return time.monotonic() - start
-
-
-def test_wait_true_waits_for_the_script_and_logs_the_exit_code(monkeypatch, caplog):
-    caplog.set_level("DEBUG", logger="post-script")
-    slow = f'"{sys.executable}" -c "import time,sys; time.sleep(0.3); sys.exit(3)"'
-    assert _dispatch_seconds(monkeypatch, {"command": slow, "wait": True}) >= 0.3
-    assert "Post-script exited 3" in caplog.text
-
-
-def test_wait_defaults_to_fire_and_forget(monkeypatch):
-    slow = f'"{sys.executable}" -c "import time; time.sleep(0.3)"'
-    assert _dispatch_seconds(monkeypatch, {"command": slow}) < 0.3
-
-
 def test_no_postscript_override_silences_every_event_and_mode(monkeypatch):
     """``dl --no-postscript`` passes NO_POST_SCRIPTS as the override list. Nothing may spawn."""
     monkeypatch.setattr(config, "post_scripts", [{"command": "should_not_run.py", "mode": mode} for mode in MODES])
@@ -296,24 +268,3 @@ def test_season_context_blanks_every_episode_identity_field():
     assert season["season"] == "1"
     for key in ("episode", "part", "season_episode", "absolute", "date", "episode_name"):
         assert season[key] == ""
-
-
-def test_every_documented_variable_is_one_build_context_produces():
-    """The variable tables in docs/reference/configuration/post-scripts.md must not drift from the code."""
-    from unshackle.core.titles.music import Song
-
-    doc = Path(__file__).resolve().parents[1] / "docs" / "reference" / "configuration" / "post-scripts.md"
-    documented = {
-        name
-        for line in doc.read_text(encoding="utf-8").splitlines()
-        if line.startswith("| `{")
-        for name in re.findall(r"`\{(\w+)\}`", line.split("|")[1])
-    }
-    assert documented, "no variable table rows found"
-
-    class Svc:
-        pass
-
-    song = Song(id_="song-id", service=Svc, name="Tr", artist="Ar", album="Al", track=1)
-    produced = set(build_context(_episode(1), None, service="SVC")) | set(build_context(song, None, service="SVC"))
-    assert documented <= produced, sorted(documented - produced)

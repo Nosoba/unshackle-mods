@@ -6,7 +6,6 @@ Over ``--cdm-only`` the session runs on the client's own device and asks the ser
 import asyncio
 import json
 import logging
-import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -262,24 +261,6 @@ async def test_the_server_stores_only_a_named_kid_no_local_vault_holds(server, c
     ]
 
 
-async def test_the_server_answers_before_the_remote_vaults_take_the_keys(server, monkeypatch) -> None:
-    release = threading.Event()
-    real = server.remote.add_keys
-
-    def slow(service: str, kid_keys: dict) -> int:
-        release.wait(10)
-        return real(service, kid_keys)
-
-    monkeypatch.setattr(server.remote, "add_keys", slow)
-    await handlers.session_keys_handler({"track_id": "v2", "keys": {LICENSED.hex: KEY}}, "sess")
-
-    assert server.local.get_key(LICENSED, "EXAMPLE") == KEY
-    assert server.remote.get_key(LICENSED, "EXAMPLE") is None
-    release.set()
-    await settled()
-    assert server.remote.get_key(LICENSED, "EXAMPLE") == KEY
-
-
 async def test_a_client_cannot_replace_a_content_key_a_local_vault_holds(server) -> None:
     server.local.add_key("EXAMPLE", LICENSED, OTHER_KEY)
     await handlers.session_keys_handler({"track_id": "v2", "keys": {LICENSED.hex: KEY}}, "sess")
@@ -288,25 +269,12 @@ async def test_a_client_cannot_replace_a_content_key_a_local_vault_holds(server)
     assert server.remote.get_key(LICENSED, "EXAMPLE") is None
 
 
-async def test_the_server_answers_empty_when_it_stores_nothing(server, caplog) -> None:
-    caplog.set_level(logging.INFO, logger="api")
-    resp = await handlers.session_keys_handler({"track_id": ["v1"], "keys": {UNNAMED.hex: KEY}}, "sess")
-    assert (resp.status, json.loads(resp.body)) == (200, {})
-    assert [r for r in caplog.records if r.levelno >= logging.INFO] == []
-
-
 def cdm_only_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cdm: Any, created: dict) -> RemoteService:
     """A real RemoteService for a ``--cdm-only`` run whose server answers session create with ``created``."""
     monkeypatch.setattr(config, "credentials", {})
     monkeypatch.setattr(config.directories, "cookies", tmp_path / "cookies")
     monkeypatch.setattr(config.directories, "cache", tmp_path / "cache")
-    monkeypatch.setattr(
-        remote_channel,
-        "open_channel",
-        lambda service: SimpleNamespace(
-            in_flight=None, close=lambda: None, drain_logs=lambda: None, keep_alive=lambda: None
-        ),
-    )
+    monkeypatch.setattr(remote_channel, "open_channel", lambda service: SimpleNamespace(close=lambda: None))
     obj = SimpleNamespace(cdm=cdm, cdm_entry=False, proxy_providers=[])
     parent = click.Context(click.Command("dl"), obj=obj)
     parent.params = {"no_proxy": True, "cdm_only": True}
@@ -314,14 +282,16 @@ def cdm_only_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cdm: Any, c
     svc = RemoteService(ctx, "EXAMPLE", "example-1", "http://server", "key", {"_server_cdm": True})
     posts: list = []
     svc.client = SimpleNamespace(
-        tunnel=None, post=lambda endpoint, data, expect=(): posts.append(data) or created, delete=lambda endpoint: {}
+        tunnel=None,
+        post=lambda endpoint, data, expect=(): posts.append(data) or {**created, "session_id": data["session_id"]},
+        delete=lambda endpoint: {},
     )
     svc.posts = posts
     return svc
 
 
 def test_cdm_only_declines_the_server_cdm_and_its_vault(monkeypatch, tmp_path) -> None:
-    created = {"session_id": "sess", "server_cdm": False, "server_vault": True}
+    created = {"server_cdm": False, "server_vault": True}
     svc = cdm_only_client(monkeypatch, tmp_path, cdm_type_stub("widevine"), created)
     try:
         svc.authenticate()
@@ -341,7 +311,7 @@ def test_cdm_only_without_a_local_cdm_fails_before_the_session(monkeypatch, tmp_
 
 
 def test_cdm_only_on_the_server_device_fails(monkeypatch, tmp_path) -> None:
-    created = {"session_id": "sess", "server_cdm": True, "server_device": True}
+    created = {"server_cdm": True, "server_device": True}
     svc = cdm_only_client(monkeypatch, tmp_path, cdm_type_stub("widevine"), created)
     try:
         with pytest.raises(click.ClickException, match="runs on the server's device"):

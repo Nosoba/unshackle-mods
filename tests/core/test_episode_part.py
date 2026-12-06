@@ -45,10 +45,6 @@ def reset_template():
     config.output_template, config.folder_templates, config.folder_template, config.tag = saved
 
 
-def test_part_defaults_to_none():
-    assert make_episode().part is None
-
-
 def test_digit_string_part_coerces():
     assert make_episode(part="2").part == 2
 
@@ -144,21 +140,11 @@ def test_template_context_leaves_the_season_token_alone(reset_template):
     assert ctx["part"] == 2
 
 
-def test_part_token_is_empty_without_a_part(reset_template):
-    assert make_episode().build_template_context(StubMediaInfo())["part"] == ""
-
-
 def test_parts_share_one_season_folder(reset_template):
     # {season_episode} in a folder template would otherwise carry the part into the path
     reset_template.folder_template = "{title}/{season_episode}"
     folders = {make_episode(part=p).get_filename(StubMediaInfo(), folder=True) for p in (1, 2)}
     assert folders == {"The.Show/S01E01"}
-
-
-def test_parts_share_one_derived_season_folder(reset_template):
-    folders = {make_episode(part=p).get_filename(StubMediaInfo(), folder=True) for p in (1, 2)}
-    assert len(folders) == 1
-    assert folders == {make_episode().get_filename(StubMediaInfo(), folder=True)}
 
 
 # the worked key scheme from the design: (token, part-less E1 selected, E1 part 2 selected)

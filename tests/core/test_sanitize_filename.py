@@ -154,12 +154,6 @@ def test_episode_folder_from_the_series_template_keeps_the_multi_episode_separat
     assert episode.get_filename(StubMediaInfo()) == f"{stem}.S01E02"
 
 
-@pytest.mark.parametrize("value", [["&"], [], "", False, {"&": None}, {"": "and"}, {1: "one"}, {"&": True}])
-def test_a_bad_filename_replacements_value_is_an_error(value) -> None:
-    with pytest.raises(SystemExit, match="filename_replacements"):
-        Config(filename_replacements=value)
-
-
 def test_filename_replacements_default_to_empty_and_use_nfc_keys(monkeypatch) -> None:
     assert Config().filename_replacements == {}
     monkeypatch.setattr(

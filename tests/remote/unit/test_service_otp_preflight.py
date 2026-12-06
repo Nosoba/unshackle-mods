@@ -49,5 +49,5 @@ def test_dsnp_preflight_runs_before_request_otp_http(request_otp, mode):
         service._request.assert_called_once()
         assert service._request.call_args.kwargs["payload"]["operationName"] == "requestOtp"
         if service._input_bridge is not None:
-            assert service._input_bridge.get_pending_prompt() is None
+            assert service._input_bridge.get_pending_ask() is None
             assert not service._input_bridge.answered

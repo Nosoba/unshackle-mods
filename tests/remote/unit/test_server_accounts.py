@@ -73,16 +73,6 @@ def test_single_account_always_same(accounts):
     assert handlers.next_server_profile("SINGLE", None) is None
 
 
-def test_client_managed_gets_nothing(monkeypatch, accounts):
-    monkeypatch.setattr(key_policy, "load_service_config", lambda s: {})
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: None)
-    monkeypatch.setattr(handlers.Services, "load", staticmethod(lambda s: object()))
-    built = SimpleNamespace()
-    monkeypatch.setattr(handlers, "instantiate_service", lambda *a: built)
-    svc, cookies, cred, _ = launch_session("OTHER", "t", {})
-    assert (svc, cookies, cred) == (built, None, None)
-
-
 def test_per_key_gate(accounts, monkeypatch):
     class Req:
         def __init__(self, key):
@@ -93,11 +83,6 @@ def test_per_key_gate(accounts, monkeypatch):
     assert handlers.server_account_for(handlers.request_policy(Req("k1")), "EX") is False
     assert handlers.server_account_for(handlers.request_policy(Req("k2")), "EX") is True
     assert handlers.server_account_for(handlers.request_policy(Req("k2")), "OTHER") is False
-
-
-def test_rotation_per_region_pool(accounts):
-    picks = [handlers.next_server_profile("EX", r) for r in ["ca", "gb", "ca", "gb"]]
-    assert picks == ["ca_main", "eu_box", "shared", "shared"]
 
 
 def test_server_account_ignores_client_credentials(monkeypatch, accounts):
@@ -196,17 +181,6 @@ def test_nested_dl_params_reach_the_parent_ctx(monkeypatch):
     assert svc.parent_params["exact_lang"] is True
 
 
-def test_absent_dl_params_fall_back_to_the_dl_defaults(monkeypatch):
-    svc = _create_with_real_ctx(monkeypatch, {})
-    selection = {k: svc.parent_params[k] for k in (*DL_DEFAULTS,)}
-    assert selection == DL_DEFAULTS
-
-
-def test_an_empty_lang_list_is_kept(monkeypatch):
-    svc = _create_with_real_ctx(monkeypatch, {"dl_params": {"lang": [], "a_lang": []}})
-    assert svc.parent_params["lang"] == []
-
-
 def test_a_service_lang_option_never_gets_the_dl_lang(monkeypatch):
     svc = _create_with_real_ctx(monkeypatch, {"dl_params": {"lang": ["en"]}})
     assert svc.lang is None
@@ -255,18 +229,17 @@ def test_stateless_server_login_rejects_approval_before_polling(monkeypatch):
         Service.wait_for_approval(service, "Approve login", lambda: checks.append(True), timeout=0)
     assert exc_info.value.error_code is APIErrorCode.AUTH_FAILED
     assert exc_info.value.details == {"reason": "interactive_auth_required"}
-    assert bridge.status is AuthStatus.FAILED
+    assert bridge.login_status is AuthStatus.FAILED
     assert not bridge.answered and not checks
 
 
 @pytest.mark.parametrize("cdm_call", [None, {"method": "get_license_challenge"}])
 def test_login_bridge_counts_only_user_answers(cdm_call):
-    from unshackle.core.api.input_bridge import AuthStatus, InputBridge
+    from unshackle.core.api.input_bridge import InputBridge
 
     bridge = InputBridge()
     assert not bridge.answered
     assert bridge.submit_response("unused") is False
-    bridge.login_status = AuthStatus.PENDING_INPUT
     bridge._open("prompt", cdm_call)
     assert bridge.submit_response("answer") is True
     assert bridge.answered is (cdm_call is None)

@@ -293,7 +293,8 @@ class Tracks:
             if lines
         )
 
-    def tree(self, add_progress: bool = False) -> tuple[Tree, list[Callable[..., None]]]:
+    def tree(self, add_progress: bool = False, music: bool = False) -> tuple[Tree, list[Callable[..., None]]]:
+        """The track listing; ``music`` shows the bit depth and sample rate of each audio track."""
         all_tracks = [*list(self), *self.chapters, *self.attachments]
 
         progress_callables = []
@@ -306,6 +307,8 @@ class Tracks:
                 track_type_plural = track_type.__name__ + ("s" if track_type != Audio and num_tracks != 1 else "")
                 tracks_tree = tree.add(gradient_text(f"{num_tracks} {track_type_plural}", style="bold"))
                 for track in tracks:
+                    text = track.line(resolution=True) if music and isinstance(track, Audio) else str(track)
+                    label = gradient_text(text[6:])
                     if add_progress and track_type not in (Chapter, Attachment):
                         progress = Progress(
                             SpinnerColumn(finished_text=""),
@@ -350,11 +353,11 @@ class Tracks:
 
                         progress_callables.append(update_track_progress)
                         track_table = Table.grid()
-                        track_table.add_row(gradient_text(str(track)[6:]))
+                        track_table.add_row(label)
                         track_table.add_row(progress)
                         tracks_tree.add(track_table)
                     else:
-                        tracks_tree.add(gradient_text(str(track)[6:]))
+                        tracks_tree.add(label)
 
             # Show Closed Captions right after Subtitles (even if no subtitle tracks exist)
             if track_type is Subtitle:
