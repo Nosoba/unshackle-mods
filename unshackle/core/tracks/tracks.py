@@ -16,7 +16,7 @@ from typing import Any
 
 from langcodes import Language
 from rich.progress import Progress, SpinnerColumn, TaskID, TextColumn, TimeRemainingColumn
-from rich.table import Table
+from rich.table import Column, Table
 from rich.tree import Tree
 
 from unshackle.core import binaries
@@ -316,7 +316,9 @@ class Tracks:
                             "•",
                             TimeRemainingColumn(compact=True, elapsed_when_finished=True),
                             "•",
-                            TextColumn("[progress.data.speed]{task.fields[downloaded]}"),
+                            TextColumn(
+                                "[progress.data.speed]{task.fields[downloaded]}", table_column=Column(min_width=11)
+                            ),
                             console=console,
                             speed_estimate_period=10,
                         )

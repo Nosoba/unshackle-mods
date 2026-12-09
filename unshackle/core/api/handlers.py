@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import functools
+import hmac
 import json
 import logging
 import re
@@ -58,6 +59,7 @@ from unshackle.core.drm import cbcs, custom_drm, device_licensed, real_kids, who
 from unshackle.core.drm.discovery import ensure_track_drm
 from unshackle.core.launch import LaunchKeys, served_context
 from unshackle.core.manifests.snapshot import capture
+from unshackle.core.proxies.controld import LocalProxy, pinning, unpin
 from unshackle.core.remote_protocol import (
     DEVICE_FACT_TYPES,
     HEALTH_ROUTE,
@@ -528,11 +530,18 @@ def refuse_stopped_relay(request: web.Request | None) -> None:
 def setup_remote_service(
     data: dict[str, Any], server: str, profile: str | None, title_id: str, request: web.Request | None = None
 ) -> Any:
-    """Open and authenticate a remote session and fetch its titles; the caller must close() it."""
+    """Open and authenticate a remote session and fetch its titles; the caller must close it with close_remote_services."""
     from unshackle.core.remote_service import RemoteError
 
     refuse_stopped_relay(request)
-    service_instance = relay_service(data, server, profile, title_id, request)
+    held: list[LocalProxy] = []
+    try:
+        with pinning(held):
+            service_instance = relay_service(data, server, profile, title_id, request)
+    except BaseException:
+        unpin(held)
+        raise
+    service_instance.forwarders = held
     login = RemoteLogin(caller_key(request), server, data["service"], title_id, service_instance)
     service_instance._input_bridge = login.bridge
     _remote_logins[login.id] = login
@@ -543,7 +552,7 @@ def setup_remote_service(
         service_instance.get_titles()
     except BaseException as exc:
         cut = login.bridge.cut or service_instance.lifetime.ended
-        service_instance.close()
+        close_remote_services([service_instance])
         if cut:
             refuse_stopped_relay(request)
         if isinstance(exc, RemoteError):
@@ -663,6 +672,7 @@ def remote_pool_key(
 
 def close_remote_services(services: list[Any]) -> None:
     for service in services:
+        unpin(getattr(service, "forwarders", []))
         with suppress(Exception, SystemExit):
             service.close()
 
@@ -1291,13 +1301,21 @@ CORS_HEADERS = {
 
 
 def request_secret_key(request: web.Request) -> str | None:
-    """The caller's API key: the X-Secret-Key header, or on SSE routes the secret_key query param."""
+    """The caller's API key: the X-Secret-Key header, or on SSE routes the secret_key query param.
+
+    aiohttp decodes header bytes that are not UTF-8 to lone surrogates. They become U+FFFD, so that the API key encodes.
+    """
     key = request.headers.get("X-Secret-Key")
     if not key:
         resource = request.match_info.route.resource
         if resource is not None and resource.canonical in SSE_QUERY_KEY_ROUTES:
             key = request.query.get("secret_key")
-    return key
+    return key.encode(errors="surrogatepass").decode(errors="replace") if key else key
+
+
+def key_matches(provided: str, expected: str) -> bool:
+    """Constant-time compare of two API keys; compare_digest refuses a str that is not ASCII, so it gets the bytes."""
+    return hmac.compare_digest(provided.encode(), expected.encode())
 
 
 def dashboard_key(serve: dict | None = None) -> str | None:
@@ -1314,15 +1332,13 @@ async def dashboard_authentication(request: web.Request, handler: Any) -> web.St
     This middleware runs before the user-key middleware, so it answers the dashboard routes
     first and no other route ever accepts the dashboard key.
     """
-    import hmac
-
     if not request.path.startswith(DASHBOARD_PREFIX):
         return await handler(request)
     expected = dashboard_key()
     if not expected:
         raise web.HTTPNotFound()
     provided = request_secret_key(request)
-    if not provided or not hmac.compare_digest(provided, expected):
+    if not provided or not key_matches(provided, expected):
         return web.json_response({"status": 401, "message": "Dashboard key is invalid."}, status=401)
     return await handler(request)
 
@@ -1362,8 +1378,6 @@ async def api_key_authentication(request: web.Request, handler: Any) -> web.Stre
     routes, so the dashboard key never reaches the limiter. Health is never limited: a client
     polls it while it waits for a restarted server.
     """
-    import hmac
-
     if request.path.startswith(DASHBOARD_PREFIX):
         return await handler(request)
     secret_key = request_secret_key(request)
@@ -1371,7 +1385,7 @@ async def api_key_authentication(request: web.Request, handler: Any) -> web.Stre
         return web.json_response({"status": 401, "message": "Secret Key is Empty."}, status=401)
     # Constant-time compare against every configured key so a valid key can't be
     # recovered byte-by-byte from response timing.
-    if not any(hmac.compare_digest(secret_key, k) for k in request.app["config"]["users"]):
+    if not any(key_matches(secret_key, k) for k in request.app["config"]["users"]):
         return web.json_response({"status": 401, "message": "Secret Key is Invalid."}, status=401)
     if request.path == HEALTH_ROUTE:
         return await handler(request)
@@ -1391,12 +1405,10 @@ def owns_job(job: Any, request: web.Request | None = None) -> bool:
     Jobs created without an owner (no-key mode / legacy) stay shared. Otherwise, only the
     API key that created the job can see it (constant-time compare).
     """
-    import hmac
-
     owner = getattr(job, "owner_key", None)
     if owner is None:
         return True
-    return hmac.compare_digest(owner, caller_key(request))
+    return key_matches(owner, caller_key(request))
 
 
 def validate_service(service_tag: str, request: web.Request | None = None) -> str | None:
@@ -2971,7 +2983,11 @@ async def session_create_handler(data: dict[str, Any], request: web.Request | No
         address = request.remote if request else None
         pending = PendingCreate(session_id, normalized_service, caller_key(request), address)
         async with get_session_store().creating(pending):
-            return await create_session(data, request, title_id, profile, pending)
+            pinned: list[LocalProxy] = []
+            try:
+                return await create_session(data, request, title_id, profile, pending, pinned)
+            finally:
+                unpin(pinned)
     except APIError:
         raise
     except (Exception, SystemExit) as e:
@@ -2990,15 +3006,21 @@ async def create_session(
     title_id: str,
     profile: str | None,
     pending: PendingCreate,
+    pinned: list[LocalProxy],
 ) -> web.Response:
     """Build the service of a remote session, store the session and start its login, unless its client ends it first.
 
     The cache directory has a name of its own, as the create that replaces this one has the same session id.
+    Each Control D forwarder that the build hands out goes into `pinned` and then to the session, which keeps it.
     """
     from unshackle.core.api.session_store import get_session_store
 
+    def decide_proxy() -> api_proxy.ProxyDecision:
+        with pinning(pinned):
+            return resolve_handler_proxy(data, normalized_service, request)
+
     normalized_service = pending.service_tag
-    proxy_param, proxy_providers = await asyncio.to_thread(resolve_handler_proxy, data, normalized_service, request)
+    proxy_param, proxy_providers = await asyncio.to_thread(decide_proxy)
 
     policy = request_policy(request)
     session_id = pending.session_id
@@ -3026,7 +3048,7 @@ async def create_session(
     )
 
     def build_service() -> Launched:
-        with capture_service_logs(service_class_name, log_buffer):
+        with capture_service_logs(service_class_name, log_buffer), pinning(pinned):
             return launch_served(purpose, data, normalized_service, title_id, profile, request)
 
     cache_data = data.get("cache", {})
@@ -3057,6 +3079,7 @@ async def create_session(
             log_buffer=log_buffer,
             pending=pending,
             client_plugins=listed_plugins,
+            forwarders=pinned,
         )
         if store.peek(session_id) is not session:
             pending.refuse()
@@ -3274,6 +3297,7 @@ async def session_tracks_handler(
                 str(t.id) for t in [*tracks.videos, *tracks.audio] if service_instance.decrypts_samples(t)
             ],
             fairplay_bridge=service_instance.fairplay_bridge() is not None,
+            license_first=service_instance.LICENSE_FIRST,
         )
 
         reply = await asyncio.to_thread(
@@ -3911,7 +3935,9 @@ async def session_delete_handler(session_id: str, request: web.Request | None = 
 
     session.end()
     cache_tag = session.cache_tag
-    cache_data = collect_cache_files(cache_tag) if cache_tag and client_owns_login(session) else {}
+    cache_data = (
+        await asyncio.to_thread(collect_cache_files, cache_tag) if cache_tag and client_owns_login(session) else {}
+    )
 
     await store.delete(session_id)
 

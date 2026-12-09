@@ -36,6 +36,7 @@ class FakeService:
     ANIME = False
     METADATA_PROVIDER = None
     DAILY = False
+    LICENSE_FIRST = False
     NO_SUBTITLES = False
     key_arrival = KeyArrival.CALLBACK
     key_source = None

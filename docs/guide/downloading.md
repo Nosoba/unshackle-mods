@@ -66,6 +66,9 @@ with `--skip-dl`.
 `--list` prints the tracks a title exposes and stops before selection. `--list-titles`
 prints every title the service returned and stops before `--wanted`/`--latest-episode`/`--latest-episodes`
 filtering. `--skip-dl` runs the licence step but skips the segment download.
+`--license-first` runs the licence step of every track of a title before any segment of that title downloads,
+so a failed licence stops the run before that title downloads data. The download then sends no second licence.
+A service can turn it on for every run with [`LICENSE_FIRST`](../reference/api/service.md).
 
 ## Choosing quality
 
@@ -639,6 +642,10 @@ and `-w` takes it. The tags and the file name keep the album track number.
     # Tracks 1 through 8, but not track 4
     unshackle dl -w 1-8,-4 EXAMPLE 81234567
     ```
+
+A song keeps its chapters. An audiobook that a service gives as a song gets its chapter list in
+the music file. [Music output files](output-and-naming.md#music-output-files) names the
+containers that hold chapters.
 
 !!! tip "Read the track list first"
     `--list-titles` prints the release with the numbers that `-w` takes. The lines above the track

@@ -36,7 +36,7 @@ class Segment:
     """One probe target: a media URL, optional byte range, its size, and duration."""
 
     url: str
-    # The original byte-range string (e.g. "0-1023"), preserved as the segment's
+    # The absolute byte range (e.g. "0-1023"), preserved as the segment's
     # identity so distinct ranges of one file are never confused with each other.
     byte_range: str | None
     # Size in bytes when derivable without a request (from a byte range); else None.
@@ -89,7 +89,8 @@ def measure_real_bitrate(
     if not segments:
         return None
 
-    items = dedupe(segments)
+    # Each HLS playlist entry represents playback, even when it repeats a byte range.
+    items = segments if track.descriptor == Track.Descriptor.HLS else dedupe(segments)
     chosen = pick_samples(items, samples)
 
     total_bytes = 0
@@ -105,7 +106,7 @@ def measure_real_bitrate(
 
     log.debug(
         f"{track.id}: real-bitrate probe desc={track.descriptor.name} "
-        f"n_seg={len(segments)} n_unique={len(items)} n_chosen={len(chosen)} "
+        f"n_seg={len(segments)} n_items={len(items)} n_chosen={len(chosen)} "
         f"sampled_bytes={total_bytes} sampled_seconds={round(total_seconds, 4)}"
     )
 
@@ -364,18 +365,22 @@ def extract_hls(track: Track, session: Session | RnetSession) -> list[Segment]:
 
 
 def hls_segments(segments: list[Any]) -> list[Segment]:
-    """Parsed HLS media segments as Segments, each with its EXT-X-BYTERANGE length when it has one."""
+    """Parsed HLS media segments as Segments, each with its absolute EXT-X-BYTERANGE ``start-end`` and length.
+
+    A byte range with no offset starts after the previous segment of the same URL (RFC 8216 4.3.2.2).
+    """
+    from unshackle.core.manifests import HLS
+
+    next_offset: dict[str, int] = {}
     out: list[Segment] = []
     for segment in segments:
         url = urljoin(segment.base_uri or "", segment.uri)
-        byte_range = segment.byterange  # "<length>[@<offset>]"
-        known_size: int | None = None
-        if byte_range:
-            length = byte_range.split("@")[0].strip()
-            if length.isdigit():
-                known_size = int(length)
+        byte_range: str | None = None
+        if segment.byterange:
+            byte_range = HLS.calculate_byte_range(segment.byterange, next_offset.get(url, 0))
+            next_offset[url] = int(byte_range.split("-")[1]) + 1
         # EXTINF durations are reliable, so they are used directly (unlike DASH).
-        out.append(Segment(url, byte_range, known_size, float(segment.duration or 0)))
+        out.append(Segment(url, byte_range, range_size(byte_range), float(segment.duration or 0)))
     return out
 
 
