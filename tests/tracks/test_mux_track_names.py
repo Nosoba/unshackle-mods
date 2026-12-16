@@ -106,7 +106,7 @@ def _mux_command(monkeypatch, tmp_path, *, original_flag=None) -> list[str]:
 
     for track, suffix in ((video, ".mp4"), (audio, ".m4a"), (subtitle, ".vtt")):
         track.path = tmp_path / f"{track.id}{suffix}"
-        track.path.write_bytes(b"")
+        track.path.write_bytes(b"WEBVTT\n\n" if isinstance(track, Subtitle) else b"")
 
     Tracks([video, audio, subtitle]).mux("Test Title", delete=False)
     return _FakePopen.command

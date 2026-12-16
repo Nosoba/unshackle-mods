@@ -1,12 +1,8 @@
 """The API's language defaults must match the CLI's.
 
-A regression guard for a real break: dl's --lang defaults to "best", but the API
-hardcoded ["orig"] in DEFAULT_DOWNLOAD_PARAMS and again at the dl.result() call
-site. A title whose service reports no original language cannot resolve "orig",
-so the request collapsed to nothing and every such API download died with
-"Original language not available for title, skipping 'orig' selection" followed
-by "There's no orig Audio Track, cannot continue". The same download from the
-CLI worked, because the CLI never defaulted to "orig".
+A regression guard for the mods default: dl's --lang and the API use ["orig"],
+while an explicit language remains unchanged. Audio keeps an empty a_lang so it
+inherits lang.
 
 The check casts defaults without running perform_download(), which needs a
 service, credentials and a network.
@@ -31,7 +27,7 @@ MIRRORED = ("lang", "v_lang", "s_lang")
 def cli_default(name: str) -> list[Any]:
     """dl's click default for ``name``, normalised to a list.
 
-    click stores a scalar default as-is (--lang is the string "best"), while the
+    click stores a scalar default as-is (--lang is the string "orig"), while the
     param itself is a LANGUAGE_RANGE that yields a list. The API always stores the
     list form, so the scalar is wrapped before comparing.
     """
@@ -56,17 +52,9 @@ def test_cast_preserves_the_declared_default(name: str) -> None:
     assert cast_dl_params(dl.cli, {})[name] == DEFAULT_DOWNLOAD_PARAMS[name]
 
 
-def test_default_lang_needs_no_title_language() -> None:
-    """The whole point: the default must not be able to collapse to nothing.
-
-    "orig" is the one token that cannot resolve on a title whose service reports
-    no language, and when it was the default every such download failed outright.
-    """
-    default = DEFAULT_DOWNLOAD_PARAMS["lang"]
-    assert any(token in default for token in ("best", "all")), (
-        f"the API's lang default {default} filters by language, so a title without a "
-        "reported original language still cannot be downloaded without arguments"
-    )
+def test_default_lang_is_the_original_language() -> None:
+    """The mods default selects the title's original language."""
+    assert DEFAULT_DOWNLOAD_PARAMS["lang"] == ["orig"]
 
 
 def test_a_lang_stays_empty_on_purpose() -> None:
@@ -77,4 +65,4 @@ def test_a_lang_stays_empty_on_purpose() -> None:
     make a_lang always truthy and silently stop ``lang`` from ever filtering audio.
     """
     assert DEFAULT_DOWNLOAD_PARAMS["a_lang"] == []
-    assert cli_default("a_lang") == ["best"], "if this changed, revisit the cascade reasoning above"
+    assert cli_default("a_lang") == [], "if this changed, revisit the cascade reasoning above"

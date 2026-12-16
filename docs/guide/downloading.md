@@ -59,7 +59,9 @@ with `--skip-dl`.
 7. **Licence**: get the content keys of each selected track, in the
    [key order](drm-and-cdm.md#keys-vaults-and-caching).
 8. **Download & decrypt**: pull the segments of the selected tracks (concurrently per
-   `--downloads`), merge them, and decrypt each track.
+   `--downloads`), merge them, and decrypt each track. An HLS packed-audio track (AAC, AC-3 or E-AC-3
+   segments with no container) loses the ID3 tag at the start of each segment in the merge, so that
+   mkvmerge reads the audio track without a warning.
 9. **Post-process**: extract closed captions, convert subtitles, repack, mux with
    `mkvmerge`, and move the finished file to your downloads directory.
 
@@ -334,7 +336,7 @@ unshackle dl -a AAC -ab 320 EXAMPLE 81234567
 ### Video and audio language
 
 [`-l` / `--lang`](cli-reference.md#language-subtitles) sets the language selection for video and
-is the fallback for audio when `--a-lang` is empty. The default is `best`. Use `orig` for the
+is the fallback for audio when `--a-lang` is empty. The default is `orig`. Use `orig` for the
 title's original language.
 
 unshackle changes the special token `orig` to the title's own original language
@@ -342,7 +344,7 @@ everywhere you use it. You can override each track type independently:
 
 - `-vl` / `--v-lang`: language for **video only** (overrides `-l` for video). Useful
   when the burned-in video language differs from the audio you want.
-- `-al` / `--a-lang`: language for **audio only**. Defaults to `best` on the CLI; for API jobs
+- `-al` / `--a-lang`: language for **audio only**. Defaults to empty on the CLI; for API jobs
   the empty `a_lang` default inherits `lang`.
 
 ```shell title="English audio over the original video"
@@ -440,6 +442,10 @@ See the [exclusion rules](#excluding-languages) for `--exact-lang`.
     and instead select the best track for **each** language present. For subtitles, `all`
     keeps every subtitle language.
 
+A service can mark an audio track as a different mix of the film, such as a commentary. Selection
+keeps the best track of each such mix beside the main track of its language, and the `-a`,
+`-c` and `-ab` filters apply to it too.
+
 ## Subtitles
 
 ### Selecting subtitle languages
@@ -520,10 +526,10 @@ unshackle dl --sub-format srt EXAMPLE 81234567
 ```
 
 !!! note "SDH stripping happens by default"
-    When a subtitle track carries the SDH flag (for the deaf/hard-of-hearing) and there
+    When a subtitle track carries the SDH or CC flag (for the deaf/hard-of-hearing) and there
     is no plain same-language subtitle, unshackle makes a stripped, non-SDH track
     automatically. The `subtitle.strip_sdh` config option controls this behaviour
-    (default on).
+    (default on). Set it to `replace` to keep only plain subtitles, with no SDH or CC track.
 
 ### Adding an external subtitle
 
@@ -755,9 +761,12 @@ gives the `*-only` and `no-*` flags, `-ad` and `-ado` for descriptive audio, and
       descriptive track is not in the original language. Select the language with `-al`.
     - A flag that drops the same tracks is an error, for example `-ado` with `--no-audio`
       or `-fso` with `-A`.
-    - A title with no track of that kind stops a run of one title. A run of more than one
-      title skips that title with a warning and continues. The run fails when it skips
-      every title.
+    - Under `-ado`, a title with no descriptive track stops a run of one title. A run of
+      more than one title skips that title with a warning and continues. The run fails when
+      it skips every title.
+    - Under `-fso`, a title with no forced track downloads its video and audio without
+      subtitles, with a warning. With `-S` it has no track left and unshackle skips it as
+      above. `--require-subs` fails a title that has no forced track in a required language.
     - unshackle reads the kind from the manifest or from the service. A track that
       neither of them marks as descriptive or forced does not match.
 
@@ -814,7 +823,9 @@ By default, `mkvmerge` muxes the tracks of a movie or an episode into a single M
     `--sample` downloads only the segments that hold the window, and `mkvmerge` cuts the output
     to the window. The cut starts at the first video keyframe in the window, so a sample can be
     some seconds short. unshackle downloads each subtitle track in full and then keeps only the
-    cues of the window.
+    cues of the window. A WebVTT track keeps its cue settings (`line:`, `position:`, `align:`).
+    A subtitle file with no text left, such as an SRT track with no cue in the window, stays out
+    of the mux, with a warning.
 
     The run stops before the download starts in two conditions: a service gives a video or
     audio track as one file with no segments and no segment index, or the title ends before the
@@ -961,7 +972,8 @@ unshackle wrote records a song as a movie. Its import then stops at the video se
 a song has no video track. Export the song again.
 
 An import uses only the content keys in the file and in your vaults. It never gets a licence
-from a CDM. When a track needs a content key that neither has, the import stops and names the
+from a CDM. A content key with no key ID of its own, such as that of a `SAMPLE-AES` MPEG-TS track, is in
+the file with the IV of its licence and its key URI, and the import gives it to the track with that key tag. When a track needs a content key that neither has, the import stops and names the
 KID. To fix this, export the title again with that track selected.
 
 An import also stops when the export names a DRM system that this version of unshackle does not
@@ -1137,5 +1149,4 @@ The count comes from the episodes the service lists, so download from the series
 from a single season. A season the service does not list in your region is not counted.
 Season 0 and episode 0 keep their numbers, and a season that already starts past the
 season before it is not changed. The renumbering runs before `--wanted`, so select episodes
-by their new numbers, for example `-w S02E05`. A whole-season selection such as `-w S05`
-matches episodes up to E999 only.
+by their new numbers, for example `-w S02E05`.

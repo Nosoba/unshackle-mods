@@ -154,7 +154,7 @@ class _CapturedCtx(Exception):
 @pytest.mark.parametrize(
     ("params", "expected"),
     [
-        ({}, (["best"], [], [], ["all"], [], False, False)),
+        ({}, (["orig"], [], [], ["all"], [], False, False)),
         (
             {
                 "lang": ["es-419"],
@@ -280,7 +280,7 @@ def test_perform_download_gives_dl_the_defaults_for_null_and_empty_values(
 
     assert seen["init"]["output_dir"] is None
     for view in (seen["parent"], seen["result"]):
-        assert view["quality"] == [] and view["vcodec"] == [] and view["acodec"] == [] and view["lang"] == ["best"]
+        assert view["quality"] == [] and view["vcodec"] == [] and view["acodec"] == [] and view["lang"] == ["orig"]
 
 
 def test_perform_download_casts_service_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

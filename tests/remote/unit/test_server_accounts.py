@@ -147,7 +147,7 @@ def _create_with_real_ctx(monkeypatch, data):
 
 
 DL_DEFAULTS = {
-    "lang": ["best"],
+    "lang": ["orig"],
     "v_lang": [],
     "a_lang": [],
     "s_lang": ["all"],

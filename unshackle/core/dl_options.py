@@ -44,7 +44,7 @@ DL_OPTIONS: dict[str, ApiOption | None] = {
     "latest_episode": ApiOption(False),
     "latest_episodes": ApiOption(None),
     "max_downloads": ApiOption(None),
-    "lang": ApiOption(["best"], remote="langs"),
+    "lang": ApiOption(["orig"], remote="langs"),
     "v_lang": ApiOption([], remote="langs"),
     "a_lang": ApiOption([], remote="langs"),
     "s_lang": ApiOption(["all"], remote="langs"),
