@@ -223,7 +223,14 @@ async def _upload_to_gofile(path: Path, name: str, folder_id: str | None) -> dic
 
 
 async def upload_job_file(
-    job_id: str, index: int, path: Path, name: str, size: int, max_bytes: int, folder_id: str | None
+    job_id: str,
+    index: int,
+    path: Path,
+    name: str,
+    size: int,
+    max_bytes: int,
+    folder_id: str | None,
+    host: str | None = None,
 ) -> dict[str, Any]:
     """Upload once, cache a successful response, and delete quota-exceeding files immediately."""
     key = (job_id, index)
@@ -242,23 +249,38 @@ async def upload_job_file(
             deleted = await _delete_path(path)
             return {"status": "quota_exceeded", "name": name, "size": size, "deleted": deleted}
 
-        buzz_token = _buzz_token()
-        if buzz_token:
-            try:
-                log.info("Job %s: uploading %s to Buzzheavier...", job_id, name)
-                result = await _upload_to_buzz(path, name, job_id)
-                log.info("Job %s: Buzzheavier upload complete for %s: %s", job_id, name, result.get("downloadPage"))
-            except Exception as exc:
-                log.warning("Job %s: Buzzheavier upload failed for %s (%s); falling back to Gofile", job_id, name, exc)
-                if not os.environ.get("GOFILE_TOKEN"):
-                    raise
-                log.info("Job %s: uploading %s to fallback Gofile...", job_id, name)
-                result = await _upload_to_gofile(path, name, folder_id)
-                log.info("Job %s: fallback Gofile upload complete for %s: %s", job_id, name, result.get("downloadPage"))
-        else:
-            log.info("Job %s: Buzzheavier disabled, uploading %s to Gofile...", job_id, name)
+        if host not in (None, "gofile"):
+            raise _invalid_file("host must be omitted or 'gofile'")
+        if host == "gofile":
+            log.info("Job %s: forcing Gofile upload for %s", job_id, name)
             result = await _upload_to_gofile(path, name, folder_id)
-            log.info("Job %s: Gofile upload complete for %s: %s", job_id, name, result.get("downloadPage"))
+        else:
+            buzz_token = _buzz_token()
+            if buzz_token:
+                try:
+                    log.info("Job %s: uploading %s to Buzzheavier...", job_id, name)
+                    result = await _upload_to_buzz(path, name, job_id)
+                    log.info(
+                        "Job %s: Buzzheavier upload complete for %s: %s",
+                        job_id, name, result.get("downloadPage")
+                    )
+                except Exception as exc:
+                    log.warning(
+                        "Job %s: Buzzheavier upload failed for %s (%s); falling back to Gofile",
+                        job_id, name, exc
+                    )
+                    if not os.environ.get("GOFILE_TOKEN"):
+                        raise
+                    log.info("Job %s: uploading %s to fallback Gofile...", job_id, name)
+                    result = await _upload_to_gofile(path, name, folder_id)
+                    log.info(
+                        "Job %s: fallback Gofile upload complete for %s: %s",
+                        job_id, name, result.get("downloadPage")
+                    )
+            else:
+                log.info("Job %s: Buzzheavier disabled, uploading %s to Gofile...", job_id, name)
+                result = await _upload_to_gofile(path, name, folder_id)
+                log.info("Job %s: Gofile upload complete for %s: %s", job_id, name, result.get("downloadPage"))
         _records[key] = UploadRecord(result, path, size)
         return dict(result)
 
@@ -281,8 +303,17 @@ def upload_status(job_id: str, index: int) -> dict[str, Any]:
 
 
 def start_upload(
-    job_id: str, index: int, path: Path, name: str, size: int, max_bytes: int, folder_id: str | None
+    job_id: str,
+    index: int,
+    path: Path,
+    name: str,
+    size: int,
+    max_bytes: int,
+    folder_id: str | None,
+    host: str | None = None,
 ) -> dict[str, Any]:
+    if host not in (None, "gofile"):
+        raise _invalid_file("host must be omitted or 'gofile'")
     key = (job_id, index)
     task = _tasks.get(key)
     if task is not None and not task.done():
@@ -300,7 +331,9 @@ def start_upload(
                 raise
         except (Exception, asyncio.CancelledError):
             pass  # A failed attempt is retryable; the output is still on disk.
-    _tasks[key] = asyncio.create_task(upload_job_file(job_id, index, path, name, size, max_bytes, folder_id))
+    _tasks[key] = asyncio.create_task(
+        upload_job_file(job_id, index, path, name, size, max_bytes, folder_id, host)
+    )
     return {"status": "uploading"}
 
 

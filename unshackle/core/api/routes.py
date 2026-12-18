@@ -1991,6 +1991,10 @@ async def upload_job_file(request: web.Request) -> web.Response:
                 type: integer
               folder_id:
                 type: string
+              host:
+                type: string
+                enum: [gofile]
+                description: Optional host override. Omit to use the configured default.
     responses:
       '200':
         description: Upload started or already cached
@@ -2005,7 +2009,16 @@ async def upload_job_file(request: web.Request) -> web.Response:
     job_id, job = _owned_job(request)
     index = data.get("index", 0)
     path, name, size = upload.resolve_job_file(job, index)
-    result = upload.start_upload(job_id, index, path, name, size, data.get("max_bytes", 2**63), data.get("folder_id"))
+    result = upload.start_upload(
+        job_id,
+        index,
+        path,
+        name,
+        size,
+        data.get("max_bytes", 2**63),
+        data.get("folder_id"),
+        data.get("host"),
+    )
     return web.json_response(result)
 
 

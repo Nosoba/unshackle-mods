@@ -155,6 +155,26 @@ async def test_buzz_primary_and_gofile_fallback(upload_app, monkeypatch):
     assert output.exists()
 
 
+async def test_explicit_gofile_host_skips_buzz(upload_app, monkeypatch):
+    _app, output = upload_app
+    called = []
+
+    async def buzz(*_args):
+        raise AssertionError("UI Gofile uploads must not call Buzzheavier")
+
+    async def gofile(path, name, folder_id):
+        called.append(folder_id)
+        return await _uploaded(path, name, folder_id)
+
+    monkeypatch.setenv("BUZZHEAVIER_ACCOUNT_ID", "test-id")
+    monkeypatch.setattr(upload, "_upload_to_buzz", buzz)
+    monkeypatch.setattr(upload, "_upload_to_gofile", gofile)
+    result = await upload.upload_job_file("ui-job", 0, output, output.name, 7, 7, None, "gofile")
+    assert result["downloadPage"] == "https://gofile.io/d/test"
+    assert called == [None]
+    upload.clear_upload_state()
+
+
 async def test_buzz_default_account_id(upload_app, monkeypatch):
     _app, output = upload_app
     called = []
