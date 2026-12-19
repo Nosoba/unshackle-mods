@@ -78,6 +78,13 @@ async def test_output_listing_upload_idempotency_and_explicit_delete(aiohttp_cli
     assert not output.exists()
 
 
+def test_upload_progress_payload_reports_bytes_and_speed():
+    upload.clear_upload_state()
+    key = ("job", 0)
+    upload._progress[key] = {"bytes_sent": 5, "bytes_total": 10, "speed": 2.5}
+    assert upload._progress_payload(key) == {"bytes_sent": 5, "bytes_total": 10, "speed": 2.5}
+
+
 async def test_upload_requires_owner_and_quota_deletes(aiohttp_client, upload_app):
     app, output = upload_app
     client = await aiohttp_client(app)

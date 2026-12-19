@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import logging
 import os
 import re
+import time
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,6 +48,11 @@ _buzz_folders: dict[str, str] = {}
 _buzz_locks: dict[str, asyncio.Lock] = {}
 # ponytail: process-local tasks are lost on API restart; files remain for a fresh retry.
 _tasks: dict[tuple[str, int], asyncio.Task[dict[str, Any]]] = {}
+_progress: dict[tuple[str, int], dict[str, float | int]] = {}
+_current_progress: contextvars.ContextVar[tuple[str, int] | None] = contextvars.ContextVar(
+    "upload_progress_key", default=None
+)
+UPLOAD_CHUNK_SIZE = 1024 * 1024
 
 
 def _lock_for(job_id: str, index: int) -> asyncio.Lock:
@@ -176,6 +183,26 @@ async def _upload_to_buzz(path: Path, name: str, job_id: str) -> dict[str, Any]:
             "size": path.stat().st_size, "name": safe_name, "deleted": False}
 
 
+def _update_progress(sent: int, total: int) -> None:
+    key = _current_progress.get()
+    if key is None:
+        return
+    state = _progress.setdefault(key, {"bytes_sent": 0, "bytes_total": total, "started": time.monotonic()})
+    state["bytes_sent"] = max(0, min(sent, total))
+    state["bytes_total"] = max(0, total)
+    elapsed = max(time.monotonic() - float(state["started"]), 0.001)
+    state["speed"] = state["bytes_sent"] / elapsed
+
+
+def _progress_payload(key: tuple[str, int]) -> dict[str, Any]:
+    state = _progress.get(key, {})
+    return {
+        "bytes_sent": int(state.get("bytes_sent", 0)),
+        "bytes_total": int(state.get("bytes_total", 0)),
+        "speed": round(float(state.get("speed", 0)), 2),
+    }
+
+
 async def _upload_to_gofile(
     path: Path, name: str, folder_id: str | None, token_override: str | None = None
 ) -> dict[str, Any]:
@@ -187,8 +214,18 @@ async def _upload_to_gofile(
 
     try:
         with closing(path.open("rb")) as file:
+            total = path.stat().st_size
+            _update_progress(0, total)
+
+            async def chunks():
+                sent = 0
+                while chunk := await asyncio.to_thread(file.read, UPLOAD_CHUNK_SIZE):
+                    yield chunk
+                    sent += len(chunk)
+                    _update_progress(sent, total)
+
             form = aiohttp.FormData(quote_fields=False)
-            form.add_field("file", file, filename=name, content_type="application/octet-stream")
+            form.add_field("file", chunks(), filename=name, content_type="application/octet-stream")
             if folder_id:
                 form.add_field("folderId", folder_id)
             timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=900)
@@ -238,12 +275,15 @@ async def upload_job_file(
     gofile_token: str | None = None,
 ) -> dict[str, Any]:
     """Upload once, cache a successful response, and delete quota-exceeding files immediately."""
+    key = (job_id, index)
+    _current_progress.set(key)
+    _progress[key] = {"bytes_sent": 0, "bytes_total": size, "started": time.monotonic(), "speed": 0}
+
     async def gofile_upload() -> dict[str, Any]:
         if gofile_token is None:
             return await _upload_to_gofile(path, name, folder_id)
         return await _upload_to_gofile(path, name, folder_id, gofile_token)
 
-    key = (job_id, index)
     async with _lock_for(job_id, index):
         record = _records.get(key)
         if record:
@@ -297,14 +337,15 @@ async def upload_job_file(
 
 
 def upload_status(job_id: str, index: int) -> dict[str, Any]:
-    task = _tasks.get((job_id, index))
+    key = (job_id, index)
+    task = _tasks.get(key)
     if task is None:
-        record = _records.get((job_id, index))
+        record = _records.get(key)
         if record:
             return dict(record.result)
         raise APIError(APIErrorCode.NOT_FOUND, "No active upload; retry the upload request")
     if not task.done():
-        return {"status": "uploading"}
+        return {"status": "uploading", **_progress_payload(key)}
     try:
         return task.result()
     except APIError:
@@ -329,7 +370,7 @@ def start_upload(
     key = (job_id, index)
     task = _tasks.get(key)
     if task is not None and not task.done():
-        return {"status": "uploading"}
+        return {"status": "uploading", **_progress_payload(key)}
     if task is not None:
         try:
             result = task.result()
@@ -346,7 +387,7 @@ def start_upload(
     _tasks[key] = asyncio.create_task(
         upload_job_file(job_id, index, path, name, size, max_bytes, folder_id, host, gofile_token)
     )
-    return {"status": "uploading"}
+    return {"status": "uploading", "bytes_sent": 0, "bytes_total": size, "speed": 0}
 
 
 async def delete_uploaded_job_file(job_id: str, index: int, path: Path) -> dict[str, Any]:
@@ -379,5 +420,6 @@ def clear_upload_state() -> None:
     _records.clear()
     _locks.clear()
     _tasks.clear()
+    _progress.clear()
     _buzz_folders.clear()
     _buzz_locks.clear()
