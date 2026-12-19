@@ -1995,6 +1995,9 @@ async def upload_job_file(request: web.Request) -> web.Response:
                 type: string
                 enum: [gofile]
                 description: Optional host override. Omit to use the configured default.
+              gofile_token:
+                type: string
+                description: Optional request-scoped Gofile token. Omit to use GOFILE_TOKEN.
     responses:
       '200':
         description: Upload started or already cached
@@ -2008,6 +2011,11 @@ async def upload_job_file(request: web.Request) -> web.Response:
     data = await json_body(request)
     job_id, job = _owned_job(request)
     index = data.get("index", 0)
+    gofile_token = data.get("gofile_token")
+    if gofile_token is not None:
+        if not isinstance(gofile_token, str) or len(gofile_token) > 512 or any(char in gofile_token for char in "\r\n"):
+            raise APIError(APIErrorCode.INVALID_INPUT, "gofile_token must be a valid string")
+        gofile_token = gofile_token.strip() or None
     path, name, size = upload.resolve_job_file(job, index)
     result = upload.start_upload(
         job_id,
@@ -2018,6 +2026,7 @@ async def upload_job_file(request: web.Request) -> web.Response:
         data.get("max_bytes", 2**63),
         data.get("folder_id"),
         data.get("host"),
+        gofile_token,
     )
     return web.json_response(result)
 

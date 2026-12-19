@@ -176,10 +176,14 @@ async def _upload_to_buzz(path: Path, name: str, job_id: str) -> dict[str, Any]:
             "size": path.stat().st_size, "name": safe_name, "deleted": False}
 
 
-async def _upload_to_gofile(path: Path, name: str, folder_id: str | None) -> dict[str, Any]:
-    token = os.environ.get("GOFILE_TOKEN")
+async def _upload_to_gofile(
+    path: Path, name: str, folder_id: str | None, token_override: str | None = None
+) -> dict[str, Any]:
+    token = (token_override if token_override is not None else os.environ.get("GOFILE_TOKEN", "")).strip()
     if not token:
         raise APIError(APIErrorCode.SERVICE_UNAVAILABLE, "GOFILE_TOKEN is not configured")
+    if any(char in token for char in "\r\n"):
+        raise APIError(APIErrorCode.INVALID_INPUT, "GOFILE token contains invalid characters")
 
     try:
         with closing(path.open("rb")) as file:
@@ -231,8 +235,14 @@ async def upload_job_file(
     max_bytes: int,
     folder_id: str | None,
     host: str | None = None,
+    gofile_token: str | None = None,
 ) -> dict[str, Any]:
     """Upload once, cache a successful response, and delete quota-exceeding files immediately."""
+    async def gofile_upload() -> dict[str, Any]:
+        if gofile_token is None:
+            return await _upload_to_gofile(path, name, folder_id)
+        return await _upload_to_gofile(path, name, folder_id, gofile_token)
+
     key = (job_id, index)
     async with _lock_for(job_id, index):
         record = _records.get(key)
@@ -253,7 +263,7 @@ async def upload_job_file(
             raise _invalid_file("host must be omitted or 'gofile'")
         if host == "gofile":
             log.info("Job %s: forcing Gofile upload for %s", job_id, name)
-            result = await _upload_to_gofile(path, name, folder_id)
+            result = await gofile_upload()
         else:
             buzz_token = _buzz_token()
             if buzz_token:
@@ -269,17 +279,18 @@ async def upload_job_file(
                         "Job %s: Buzzheavier upload failed for %s (%s); falling back to Gofile",
                         job_id, name, exc
                     )
-                    if not os.environ.get("GOFILE_TOKEN"):
+                    fallback_token = gofile_token if gofile_token is not None else os.environ.get("GOFILE_TOKEN", "")
+                    if not fallback_token.strip():
                         raise
                     log.info("Job %s: uploading %s to fallback Gofile...", job_id, name)
-                    result = await _upload_to_gofile(path, name, folder_id)
+                    result = await gofile_upload()
                     log.info(
                         "Job %s: fallback Gofile upload complete for %s: %s",
                         job_id, name, result.get("downloadPage")
                     )
             else:
                 log.info("Job %s: Buzzheavier disabled, uploading %s to Gofile...", job_id, name)
-                result = await _upload_to_gofile(path, name, folder_id)
+                result = await gofile_upload()
                 log.info("Job %s: Gofile upload complete for %s: %s", job_id, name, result.get("downloadPage"))
         _records[key] = UploadRecord(result, path, size)
         return dict(result)
@@ -311,6 +322,7 @@ def start_upload(
     max_bytes: int,
     folder_id: str | None,
     host: str | None = None,
+    gofile_token: str | None = None,
 ) -> dict[str, Any]:
     if host not in (None, "gofile"):
         raise _invalid_file("host must be omitted or 'gofile'")
@@ -332,7 +344,7 @@ def start_upload(
         except (Exception, asyncio.CancelledError):
             pass  # A failed attempt is retryable; the output is still on disk.
     _tasks[key] = asyncio.create_task(
-        upload_job_file(job_id, index, path, name, size, max_bytes, folder_id, host)
+        upload_job_file(job_id, index, path, name, size, max_bytes, folder_id, host, gofile_token)
     )
     return {"status": "uploading"}
 
