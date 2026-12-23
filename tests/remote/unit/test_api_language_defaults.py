@@ -61,8 +61,9 @@ def test_a_lang_stays_empty_on_purpose() -> None:
     """Empty is what lets an API caller's ``lang`` reach the audio tracks.
 
     dl computes ``audio_languages = a_lang or lang``, so an empty a_lang cascades to
-    lang. The CLI's --a-lang defaults to "best" instead, but copying that here would
-    make a_lang always truthy and silently stop ``lang`` from ever filtering audio.
+    lang. The CLI's --a-lang mods default is "best", but copying that into the API
+    would make a_lang always truthy and silently stop ``lang`` from ever filtering
+    audio for API callers.
     """
     assert DEFAULT_DOWNLOAD_PARAMS["a_lang"] == []
-    assert cli_default("a_lang") == [], "if this changed, revisit the cascade reasoning above"
+    assert cli_default("a_lang") == ["best"], "if this changed, revisit the cascade reasoning above"

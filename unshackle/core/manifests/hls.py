@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import html
 import json
 import logging
 import os
@@ -50,6 +49,7 @@ from unshackle.core.drm.verify import decrypt_track
 from unshackle.core.events import events
 from unshackle.core.manifests.dash import PeriodRebase, mdhd_timescale, missing_language, rebase_webvtt_files
 from unshackle.core.manifests.hls_keys import KeySpan, ReadInit, identity_sample_aes, key_spans, keyformat
+from unshackle.core.manifests.ism_init import BitReader, read_hevc_sps_size, remove_emulation_prevention
 from unshackle.core.manifests.segment_pipeline import (
     append_segment,
     check_decrypted,
@@ -62,7 +62,7 @@ from unshackle.core.session import RnetResponse, RnetSession, unrecorded, utf8_t
 from unshackle.core.tracks import Audio, DownloadContext, Subtitle, Tracks, Video
 from unshackle.core.tracks.segment_store import DownloadMode, SegmentStore
 from unshackle.core.tracks.track import DRM_PREFERENCE_TYPES, Track
-from unshackle.core.utilities import get_extension, is_close_match, log_event, try_ensure_utf8
+from unshackle.core.utilities import get_extension, is_close_match, log_event
 from unshackle.core.utils import run_proxy
 from unshackle.core.utils.redact import safe_display_url
 from unshackle.core.utils.subprocess import log_tool_run
@@ -282,7 +282,6 @@ class HLS:
             audio_codec: Audio.Codec | None = None
             primary_track_type: type[Audio] | type[Video]
             try:
-                # TODO: Any better way to figure out the primary track type?
                 if playlist.stream_info.codecs:
                     video_codec = Video.Codec.from_codecs(playlist.stream_info.codecs)
             except ValueError:
@@ -322,7 +321,7 @@ class HLS:
                     url=urljoin(playlist.base_uri, playlist.uri),
                     codec=cast(Any, video_codec or audio_codec),
                     language=language,  # HLS manifests do not seem to have language info
-                    is_original_lang=True,  # TODO: All we can do is assume Yes
+                    is_original_lang=True,
                     bitrate=playlist.stream_info.average_bandwidth or playlist.stream_info.bandwidth,
                     descriptor=Video.Descriptor.HLS,
                     drm=session_drm,
@@ -403,7 +402,7 @@ class HLS:
                     data={"hls": {"media": media}},
                     **(
                         dict(
-                            bitrate=0,  # TODO: M3U doesn't seem to state bitrate?
+                            bitrate=0,  # EXT-X-MEDIA has no BANDWIDTH attribute
                             channels=media.channels,
                             joc=joc,
                             extra={"atmos": True} if atmos else None,
@@ -620,100 +619,67 @@ class HLS:
 
         Returns None when no SPS yields a plausible resolution, leaving the track's width/height
         unset rather than poisoning them with garbage.
+
+        The NAL type compares include the forbidden_zero_bit, so that a PES header, with a byte of 0x80 and up
+        after the same start code, never matches.
         """
-
-        class _BitReader:
-            def __init__(self, buf: bytes) -> None:
-                self.data = buf
-                self.pos = 0
-
-            def bits(self, n: int) -> int:
-                val = 0
-                for _ in range(n):
-                    val = (val << 1) | ((self.data[self.pos >> 3] >> (7 - (self.pos & 7))) & 1)
-                    self.pos += 1
-                return val
-
-            def ue(self) -> int:
-                zeros = 0
-                while self.bits(1) == 0:
-                    zeros += 1
-                return (1 << zeros) - 1 + self.bits(zeros) if zeros else 0
-
-            def se(self) -> int:
-                val = self.ue()
-                return (val + 1) // 2 if val & 1 else -(val // 2)
-
-        # H.264: NAL type 7 (SPS), identified by byte & 0x1F == 7
-        # H.265: NAL type 33 (SPS), identified by (byte >> 1) & 0x3F == 33
-        # Find SPS NAL unit via start code
         for i in range(len(data) - 4):
-            start3 = data[i : i + 3] == b"\x00\x00\x01"
-            start4 = data[i : i + 4] == b"\x00\x00\x00\x01"
-            if not start3 and not start4:
+            if data[i : i + 3] != b"\x00\x00\x01":
                 continue
-            offset = i + (4 if start4 else 3)
-            if offset >= len(data):
-                continue
-
-            nal_byte = data[offset]
-            h264_type = nal_byte & 0x1F
-            h265_type = (nal_byte >> 1) & 0x3F
+            sps = remove_emulation_prevention(data[i + 3 : i + 259])
 
             # H.264 SPS (NAL type 7)
-            if h264_type == 7:
-                sps = data[offset : offset + 64]
-                if len(sps) < 5:
-                    continue
+            if sps[0] & 0x9F == 7:
                 try:
-                    r = _BitReader(sps[1:])  # skip NAL header byte
-                    profile = r.bits(8)
-                    r.bits(8)  # constraint flags
-                    r.bits(8)  # level
-                    r.ue()  # sps_id
+                    r = BitReader(sps[1:])  # skip NAL header byte
+                    profile = r.read_bits(8)
+                    r.read_bits(8)  # constraint flags
+                    r.read_bits(8)  # level
+                    r.read_ue()  # sps_id
 
+                    chroma = 1
                     if profile in (100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134):
-                        chroma = r.ue()
+                        chroma = r.read_ue()
                         if chroma == 3:
-                            r.bits(1)
-                        r.ue()  # bit_depth_luma
-                        r.ue()  # bit_depth_chroma
-                        r.bits(1)  # qpprime_y_zero_transform_bypass
-                        if r.bits(1):  # scaling_matrix_present
-                            for j in range(6 if chroma != 3 else 12):
-                                if r.bits(1):
+                            r.read_bits(1)
+                        r.read_ue()  # bit_depth_luma
+                        r.read_ue()  # bit_depth_chroma
+                        r.read_bits(1)  # qpprime_y_zero_transform_bypass
+                        if r.read_bits(1):  # scaling_matrix_present
+                            for j in range(8 if chroma != 3 else 12):
+                                if r.read_bits(1):
                                     last = 8
                                     for _ in range(16 if j < 6 else 64):
                                         if last != 0:
-                                            last = (last + r.se()) & 0xFF
+                                            last = (last + r.read_se()) & 0xFF
 
-                    r.ue()  # log2_max_frame_num
-                    poc_type = r.ue()
+                    r.read_ue()  # log2_max_frame_num
+                    poc_type = r.read_ue()
                     if poc_type == 0:
-                        r.ue()
+                        r.read_ue()
                     elif poc_type == 1:
-                        r.bits(1)
-                        r.se()
-                        r.se()
-                        for _ in range(r.ue()):
-                            r.se()
+                        r.read_bits(1)
+                        r.read_se()
+                        r.read_se()
+                        for _ in range(r.read_ue()):
+                            r.read_se()
 
-                    r.ue()  # max_num_ref_frames
-                    r.bits(1)  # gaps_in_frame_num
+                    r.read_ue()  # max_num_ref_frames
+                    r.read_bits(1)  # gaps_in_frame_num
 
-                    w_mbs = r.ue() + 1
-                    h_map = r.ue() + 1
-                    frame_mbs_only = r.bits(1)
+                    w_mbs = r.read_ue() + 1
+                    h_map = r.read_ue() + 1
+                    frame_mbs_only = r.read_bits(1)
                     if not frame_mbs_only:
-                        r.bits(1)
-                    r.bits(1)  # direct_8x8_inference
+                        r.read_bits(1)
+                    r.read_bits(1)  # direct_8x8_inference
 
                     cl = cr = ct = cb = 0
-                    if r.bits(1):  # crop
-                        cl, cr, ct, cb = r.ue(), r.ue(), r.ue(), r.ue()
+                    if r.read_bits(1):  # crop
+                        cl, cr, ct, cb = r.read_ue(), r.read_ue(), r.read_ue(), r.read_ue()
 
-                    width = w_mbs * 16 - (cl + cr) * 2
-                    height = (2 - frame_mbs_only) * h_map * 16 - (ct + cb) * 2
+                    width = w_mbs * 16 - (cl + cr) * (2 if chroma in (1, 2) else 1)
+                    height = (2 - frame_mbs_only) * (h_map * 16 - (ct + cb) * (2 if chroma == 1 else 1))
                     if not HLS.is_plausible_resolution(width, height):
                         continue
                     return (width, height, Video.Codec.AVC)
@@ -721,53 +687,9 @@ class HLS:
                     continue
 
             # H.265 SPS (NAL type 33)
-            elif h265_type == 33:
-                sps = data[offset : offset + 128]
-                if len(sps) < 10:
-                    continue
+            elif sps[0] >> 1 == 33:
                 try:
-                    r = _BitReader(sps[2:])  # skip 2-byte NAL header
-                    r.bits(4)  # sps_video_parameter_set_id
-                    max_sub_layers = r.bits(3)
-                    r.bits(1)  # sps_temporal_id_nesting
-
-                    # profile_tier_level
-                    r.bits(2)  # general_profile_space
-                    r.bits(1)  # general_tier
-                    r.bits(5)  # general_profile_idc
-                    r.bits(32)  # general_profile_compatibility_flags
-                    r.bits(48)  # general_constraint_indicator_flags
-                    r.bits(8)  # general_level_idc
-                    sub_layer_flags = []
-                    for _ in range(max_sub_layers - 1):
-                        sub_layer_flags.append((r.bits(1), r.bits(1)))
-                    if max_sub_layers - 1 > 0:
-                        for _ in range(8 - (max_sub_layers - 1)):
-                            r.bits(2)
-                    for profile_present, level_present in sub_layer_flags:
-                        if profile_present:
-                            r.bits(2 + 1 + 5 + 32 + 48 + 8)
-                        if level_present:
-                            r.bits(8)
-
-                    r.ue()  # sps_seq_parameter_set_id
-                    chroma = r.ue()
-                    if chroma == 3:
-                        r.bits(1)
-
-                    width = r.ue()
-                    height = r.ue()
-
-                    if r.bits(1):  # conformance_window
-                        cl = r.ue()
-                        cr = r.ue()
-                        ct = r.ue()
-                        cb = r.ue()
-                        sub_w = 2 if chroma in (1, 2) else 1
-                        sub_h = 2 if chroma == 1 else 1
-                        width -= (cl + cr) * sub_w
-                        height -= (ct + cb) * sub_h
-
+                    _, width, height, _ = read_hevc_sps_size(BitReader(sps))
                     if not HLS.is_plausible_resolution(width, height):
                         continue
                     return (width, height, Video.Codec.HEVC)
@@ -1001,6 +923,8 @@ class HLS:
 
         name_len = len(str(total_segments))
         discon_i = 0
+        is_text = isinstance(track, Subtitle) and track.codec not in (Subtitle.Codec.fVTT, Subtitle.Codec.fTTML)
+        fixed: set[Path] = set()
         sample_pool: SampleAESDecrypter | None = None
         encryption_data: tuple[m3u8.Key | None, DRM_T] | None = None
         # the first segment a key decrypts: clear segments before it stay as they are for the merge
@@ -1019,14 +943,19 @@ class HLS:
                 via: List of files to merge, in sequence.
                 delete: Delete each source file after this function merges it.
                 include_map_data: Whether to include the init map data.
-                raw: Keep the leading ID3 tags of packed audio, because a whole-track decrypt reads
-                    the merged ciphertext next. Its output keeps the tags between segments.
+                raw: Keep the leading ID3 tags of packed audio and the bytes of text subtitles, because a
+                    whole-track decrypt reads the merged ciphertext next. Its output keeps the tags between
+                    segments.
+
+            The text fixups of a subtitle go to each plaintext file that no earlier merge fixed.
             """
             store.rewriting()
             prepend = include_map_data and map_data and map_data[1]
             strip = packed and not raw
-            append = append_packed_audio if strip else partial(append_segment, is_text_subtitle=False)
-            if len(via) == 1 and not prepend and delete and not (strip and leading_id3(via[0])):
+            to_fix = set(via) - fixed if is_text and not raw else set()
+            if not raw:
+                fixed.add(to)
+            if len(via) == 1 and not prepend and delete and not to_fix and not (strip and leading_id3(via[0])):
                 try:
                     os.replace(via[0], to)
                     return
@@ -1037,7 +966,10 @@ class HLS:
                     assert map_data is not None
                     x.write(map_data[1])
                 for file in via:
-                    append(x, file)
+                    if strip:
+                        append_packed_audio(x, file)
+                    else:
+                        append_segment(x, file, is_text_subtitle=file in to_fix)
                     x.flush()
                     if delete:
                         file.unlink()
@@ -1112,10 +1044,13 @@ class HLS:
                 merge(to=merged_path, via=files, delete=True, include_map_data=True)
             else:
                 # AES segments must be decrypted individually before merging: each segment
-                # likely carries its own 16-byte padding
+                # likely carries its own 16-byte padding. A segment before the first key tag is clear
                 store.rewriting()
+                first_keyed = next((start for start, key in plan.keys.items() if key), 0)
                 for file in files:
                     if isinstance(drm, ClearKey):
+                        if int(file.stem) < first_keyed:
+                            continue
                         drm.iv = segment_iv(drm, encryption_data[0], int(file.stem))
                     drm.decrypt(file)
                 merge(to=merged_path, via=files, delete=True, include_map_data=True)
@@ -1160,22 +1095,6 @@ class HLS:
                     new_span = i in plan.keys
                     key = plan.keys.get(i)
                     key_changed = bool(new_span and i and encryption_data and encryption_data[0] != key)
-
-                    if isinstance(track, Subtitle):
-                        segment_file_ext = get_extension(segment.uri) or ""
-                        segment_file_path = segment_save_dir / f"{str(i).zfill(name_len)}{segment_file_ext}"
-                        original_data = segment_file_path.read_bytes()
-                        segment_data = try_ensure_utf8(original_data)
-                        if track.codec not in (Subtitle.Codec.fVTT, Subtitle.Codec.fTTML):
-                            segment_data = (
-                                segment_data.decode("utf8")
-                                .replace("&lrm;", html.unescape("&lrm;"))
-                                .replace("&rlm;", html.unescape("&rlm;"))
-                                .encode("utf8")
-                            )
-                        if segment_data != original_data:
-                            store.rewriting()
-                            segment_file_path.write_bytes(segment_data)
 
                     if segment.discontinuity and i != 0:
                         if encryption_data:

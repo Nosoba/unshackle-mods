@@ -8,6 +8,8 @@ hand-off and the cleanup.
 from __future__ import annotations
 
 import html
+import io
+import re
 import shutil
 import zlib
 from collections.abc import Callable, Iterator
@@ -52,13 +54,21 @@ def text_subtitle_bytes(data: bytes) -> bytes:
     )
 
 
+WEBVTT_HEADER = re.compile(rb"(?:\xef\xbb\xbf)?WEBVTT(?:[ \t\r\n]|\Z)")
+
+
 def append_segment(dst: BinaryIO, segment_file: Path, is_text_subtitle: bool) -> None:
-    """Append one segment file to the output, with the text subtitle fixups when they apply."""
-    if is_text_subtitle:
-        dst.write(text_subtitle_bytes(segment_file.read_bytes()))
-    else:
-        with open(segment_file, "rb") as src:
-            shutil.copyfileobj(src, dst, 1024 * 1024)
+    """Append one segment file to the output, with the text subtitle fixups when they apply.
+
+    A segment that starts with a WEBVTT header gets a blank line before it when the output already holds data,
+    because the last cue of the segment before it can end with no newline.
+    """
+    with open(segment_file, "rb") as file:
+        src: BinaryIO = io.BytesIO(text_subtitle_bytes(file.read())) if is_text_subtitle else file
+        if dst.tell() and WEBVTT_HEADER.match(src.read(10)):
+            dst.write(b"\n\n")
+        src.seek(0)
+        shutil.copyfileobj(src, dst, 1024 * 1024)
 
 
 class RollingMerge:
@@ -69,7 +79,7 @@ class RollingMerge:
     decryption) appends the file that future gives, so the output never holds raw bytes. A merge that
     resumes a checkpoint starts at its cursor, with dst at the checkpoint length.
 
-    `append(dst, segment_file)` writes one segment; the default is a plain byte copy. A parser
+    `append(dst, segment_file)` writes one segment; the default is `append_segment` with no text fixups. A parser
     whose merge needs a per-segment transform, or a head that only exists once segment 0 has
     landed (ISM), passes its own.
     """
@@ -161,6 +171,7 @@ def license_drm(
     ctx: DownloadContext,
     kid: UUID | None = None,
     probe: Callable[[], UUID | None] | None = None,
+    span_drms: list[DRM_T] | None = None,
 ) -> None:
     """The licence step: get the content keys of `drm` for `track` through ctx.license_widevine, with progress.
 
@@ -168,7 +179,8 @@ def license_drm(
     what `probe` reads from the init. An HLS or ISM DRM comes from the track's own key tag or protection
     header, so its first KID stands in when the init names none. A cipher that is not CENC (``own_cipher``) gets
     no KID: there is none in its media. A failed `probe` fails only this track; a failed licence cancels the run.
-    ctx.license_widevine licenses every DRM system; dl and services pass it by keyword.
+    ctx.license_widevine licenses every DRM system; dl and services pass it by keyword. A track with more than one
+    content key span gives the DRM objects of the span in `span_drms`.
     """
     if not isinstance(drm, LICENSABLE[track.descriptor]) or held_key(drm):
         return
@@ -178,13 +190,13 @@ def license_drm(
         if not track_kid and track.descriptor in (Track.Descriptor.HLS, Track.Descriptor.ISM):
             track_kid = getattr(drm, "kid", None)
     with licensing(ctx):
-        if not ctx.license_widevine:
+        if not (licence := ctx.span_licence(track, span_drms)):
             raise coded(
                 ValueError(f"No licence callback for the {drm_type_name(drm)} DRM of track {track.id}"),
                 APIErrorCode.DRM_ERROR,
             )
         ctx.progress(downloaded="LICENSING")
-        ctx.license_widevine(drm, track_kid=track_kid)
+        licence(drm, track_kid=track_kid)
         ctx.progress(downloaded="[yellow]LICENSED")
 
 

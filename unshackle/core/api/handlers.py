@@ -22,12 +22,13 @@ from typing import Any, Final, Literal, NamedTuple, Optional
 
 import click
 from aiohttp import web
+from pywidevine.cdm import Cdm as WidevineCdm
 
 from unshackle.core import login, plugins
 from unshackle.core.api import api_proxy, licence_cap, server_keys
 from unshackle.core.api.client_presence import ClientState
 from unshackle.core.api.compression import InflateLimitError, safe_inflate
-from unshackle.core.api.errors import APIError, categorize_exception, handle_api_exception
+from unshackle.core.api.errors import RETRYABLE, APIError, categorize_exception, handle_api_exception, named_code
 from unshackle.core.api.input_bridge import InputBridge, NoUserBridge, StatelessInputBridge
 from unshackle.core.api.key_policy import KeyPolicy, api_keys, named_services
 from unshackle.core.api.licence_cap import is_whole_number
@@ -56,7 +57,7 @@ from unshackle.core.cdm.detect import cdm_label, cdm_system, cdm_type_stub
 from unshackle.core.cdm.loader import default_device, device_system
 from unshackle.core.config import config
 from unshackle.core.dl_options import DEFAULT_DOWNLOAD_PARAMS
-from unshackle.core.drm import custom_drm, plugin_licensed, real_kids, vaulted_drms, whole_file_cipher
+from unshackle.core.drm import custom_drm, plugin_licensed, real_kids, vaulted_drms
 from unshackle.core.drm.discovery import ensure_track_drm
 from unshackle.core.launch import LaunchKeys, served_context
 from unshackle.core.manifests.snapshot import capture
@@ -89,6 +90,7 @@ from unshackle.core.services import Services
 from unshackle.core.session import RnetSession
 from unshackle.core.title_source import carried_keyformats, service_licence
 from unshackle.core.titles import Episode, Song
+from unshackle.core.titles.title import WantedKeys
 from unshackle.core.tracks import Tracks
 from unshackle.core.tunnel import (
     HEARTBEAT,
@@ -331,11 +333,12 @@ def write_client_cache(cache_data: Any, cache_tag: str, text: bool = False) -> N
     if len(cache_data) > MAX_SESSION_CACHE_KEYS:
         raise APIError(APIErrorCode.INVALID_INPUT, f"{field} must hold at most {MAX_SESSION_CACHE_KEYS} entries")
     files: dict[str, str] = {}
+    skipped: list[str] = []
     budget = MAX_SESSION_CACHE_BYTES
     for key, content in cache_data.items():
         safe_name = safe_cache_key(key)
         if not safe_name:
-            log.warning(f"Rejecting unsafe session cache key: {sanitize_log(key)}")
+            skipped.append(f"unsafe key {key}")
             continue
         if not isinstance(content, str):
             raise APIError(APIErrorCode.INVALID_INPUT, f"{field} values must be strings")
@@ -354,7 +357,7 @@ def write_client_cache(cache_data: Any, cache_tag: str, text: bool = False) -> N
             kind = "text" if text else "compressed text"
             raise APIError(APIErrorCode.INVALID_INPUT, f"cache value {sanitize_log(key)} is not {kind}") from None
         if not safe_cache_payload(decompressed):
-            log.warning(f"Rejecting session cache file {sanitize_log(key)}: it holds a type a peer may not send")
+            skipped.append(f"a type a peer may not send in {key}")
             continue
         files[safe_name] = decompressed
     cache_dir = config.directories.cache / cache_tag
@@ -367,7 +370,11 @@ def write_client_cache(cache_data: Any, cache_tag: str, text: bool = False) -> N
             target.write_text(decompressed, encoding="utf-8")
             digests[safe_name] = hashlib.sha256(target.read_bytes()).hexdigest()
         except OSError as e:
-            log.warning(f"Skipping session cache key {sanitize_log(safe_name)}: {e}")
+            skipped.append(str(e))
+    if skipped:
+        log.warning(
+            f"Skipped {len(skipped)} of {len(cache_data)} session cache files: {sanitize_log('; '.join(skipped))}"
+        )
     with suppress(OSError):
         (cache_dir / CLIENT_DIGESTS).write_text(json.dumps(digests), encoding="utf-8")
 
@@ -784,7 +791,7 @@ def end_reopening(stop: RelayStop) -> None:
     """
     services = [entry.instance for entry in list(_remote_logins.values())]
     services += [lease.service for lease in _remote_pool.values() if lease.service]
-    stop.end(*(s for s in services if s._reopen_lock.locked() and not s.lifetime.ended))
+    stop.end(*(s for s in services if s.lifetime.reopen_lock.locked() and not s.lifetime.ended))
     asyncio.get_running_loop().call_later(LOGIN_WAIT, end_reopening, stop)
 
 
@@ -1707,26 +1714,13 @@ async def list_tracks_handler(data: dict[str, Any], request: web.Request | None 
 
             if wanted:
                 # Filter titles based on wanted episodes, similar to how dl.py does it
-                matching_titles: list[Any] = []
+                wanted_keys = WantedKeys(wanted)
                 log.debug(f"Filtering {len(titles_list)} titles with {len(wanted)} wanted episodes")
-                for title in titles_list:
-                    if isinstance(title, Episode):
-                        episode_key = f"{title.season}x{title.number}{part_key_suffix(title.part)}"
-                        if title.matches_wanted(wanted):
-                            log.debug(f"Episode {episode_key} matches wanted list")
-                            matching_titles.append(title)
-                        else:
-                            log.debug(f"Episode {episode_key} not in wanted list")
-                    elif isinstance(title, Song):
-                        song_key = "{}x{}".format(*title.listing_number)
-                        if title.matches_wanted(wanted):
-                            log.debug(f"Song {song_key} matches wanted list")
-                            matching_titles.append(title)
-                        else:
-                            log.debug(f"Song {song_key} not in wanted list")
-                    else:
-                        matching_titles.append(title)
-
+                matching_titles = [
+                    title
+                    for title in titles_list
+                    if not isinstance(title, (Episode, Song)) or title.matches_wanted(wanted_keys)
+                ]
                 log.debug(f"Found {len(matching_titles)} matching titles")
 
                 if not matching_titles:
@@ -1762,7 +1756,7 @@ async def list_tracks_handler(data: dict[str, Any], request: web.Request | None 
                             continue
                         except Exception as e:
                             failed_episodes.append(f"S{title.season}E{title.number:02d}{part_key_suffix(title.part)}")
-                            log.debug(f"Error getting tracks for {title.season}x{title.number}: {e}")
+                            log.debug(f"Error getting tracks for {title.season}x{title.number}: {sanitize_log(e)}")
                             continue
 
                     if episodes_data:
@@ -1889,7 +1883,7 @@ async def list_download_jobs_handler(data: dict[str, Any], request: web.Request 
 
         def get_sort_key(job: Any) -> Any:
             """Get the value to sort on, and give a None value a default."""
-            value = getattr(job, sort_by, None)
+            value = job.status.value if sort_by == "status" else getattr(job, sort_by, None)
             if value is None:
                 if sort_by in ["created_time", "started_time", "completed_time"]:
                     from datetime import datetime
@@ -2952,12 +2946,12 @@ def client_config_overlay(
             )
     identity = any(key in allowed and scalar(value) for key, value in supplied.items())
     merged = {k: v for k, v in service_config.items() if not identity or k not in allowed or isinstance(v, dict)}
+    if ignored := ", ".join(key for key in supplied if key not in allowed and key != "preferences"):
+        log.warning(f"Ignoring service_config.{sanitize_log(ignored)}: the service does not take it from a client")
     for key, value in supplied.items():
-        if key == "preferences":
-            continue
         if key not in allowed:
-            log.warning(f"Ignoring service_config.{sanitize_log(str(key))}: the service does not take it from a client")
-        elif isinstance(value, dict):
+            continue
+        if isinstance(value, dict):
             existing = merged.get(key)
             base = existing if isinstance(existing, dict) else {}
             # JSON makes every client key a string, so a server key it spells the same way gives way
@@ -3098,8 +3092,7 @@ async def session_create_handler(data: dict[str, Any], request: web.Request | No
         )
 
     try:
-        address = request.remote if request else None
-        pending = PendingCreate(session_id, normalized_service, caller_key(request), address)
+        pending = PendingCreate(session_id, normalized_service, *session_holder(request))
         async with get_session_store().creating(pending):
             pinned: list[LocalProxy] = []
             try:
@@ -3116,6 +3109,16 @@ async def session_create_handler(data: dict[str, Any], request: web.Request | No
             context={"operation": "session_create", "service": service_tag, "title_id": title_id},
             debug_mode=debug_mode,
         )
+
+
+def client_report(client: Any, client_id: str | None) -> dict[str, Any]:
+    """The client blob of a remote session for the dashboard: capped at 4096 bytes, with the server's member id.
+
+    Every dashboard viewer sees it, so an arbitrary client cannot push more, and only the server names the member.
+    """
+    report = dict(client) if isinstance(client, dict) and len(json.dumps(client, default=str)) <= 4096 else {}
+    report.pop("discord_id", None)
+    return report | ({"discord_id": client_id} if client_id else {})
 
 
 async def create_session(
@@ -3178,7 +3181,6 @@ async def create_session(
             return launch_served(purpose, data, normalized_service, title_id, profile, request)
 
     cache_data, as_text = client_cache(data)
-    client = data.get("client")
     store = get_session_store()
     try:
         pending.require_live()
@@ -3193,14 +3195,14 @@ async def create_session(
             service_instance,
             owner_key=pending.owner_key,
             creator_ip=pending.creator_ip,
+            client_id=pending.client_id,
             server_account=(profile or "default") if server_account else None,
             cache_tag=session_cache_tag,
             policy=policy,
             licensing=licensing,
             client_auth=not server_account
             and (cookies is not None or credential is not None or bool(cache_data and session_cache_tag)),
-            # Echoed to every dashboard viewer, so cap what an arbitrary client can push into it.
-            client=client if isinstance(client, dict) and len(json.dumps(client, default=str)) <= 4096 else {},
+            client=client_report(data.get("client"), pending.client_id),
             input_bridge=bridge,
             log_buffer=log_buffer,
             pending=pending,
@@ -3398,7 +3400,7 @@ async def session_tracks_handler(
                 chapters = await asyncio.to_thread(service_instance.get_chapters, title)
                 session.chapters_by_title[str(title_id)] = chapters if chapters else []
             except (Exception, SystemExit) as e:
-                log.debug("get_chapters failed for title %s: %s", title_id, e)
+                log.debug("get_chapters failed for title %s: %s", title_id, sanitize_log(e))
                 session.chapters_by_title[str(title_id)] = []
 
             snapshot = await asyncio.to_thread(capture, tracks, config.serve.get("compression_level", 1))
@@ -3562,7 +3564,8 @@ async def get_validated_session(session_id: str, request: web.Request | None, ne
 
     Ownership is bound to the authenticating X-Secret-Key rather than the source IP:
     behind a reverse proxy every caller shares the proxy's address, so the IP check
-    (kept as defence in depth) cannot distinguish users on its own. With ``needs_channel``, the handler
+    (kept as defence in depth) cannot distinguish users on its own. On a shared API key the member that
+    ``X-Client-Id`` names owns it too. With ``needs_channel``, the handler
     refuses a remote session whose client never attached the remote session channel.
     """
     from unshackle.core.api.session_store import get_session_store
@@ -3571,7 +3574,7 @@ async def get_validated_session(session_id: str, request: web.Request | None, ne
     session = await store.get(session_id)
     if not session:
         raise session_not_found(session_id)
-    if request is not None and not holds(session, caller_key(request), request.remote):
+    if request is not None and not holds(session, *session_holder(request)):
         raise APIError(APIErrorCode.FORBIDDEN, "Session access denied")
     if needs_channel and session.presence.state is ClientState.AWAITED:
         raise APIError(APIErrorCode.CLIENT_OUTDATED, CLIENT_OUTDATED_MESSAGE)
@@ -3660,7 +3663,8 @@ def handle_proxy_license(
         raise
     except (Exception, SystemExit) as exc:
         log.exception(f"{sanitize_log(drm_type)} licence request failed for the proxied challenge")
-        raise APIError(APIErrorCode.SERVICE_ERROR, f"Licence request failed: {exc}") from None
+        code = named_code(exc, APIErrorCode.SERVICE_ERROR)
+        raise APIError(code, f"Licence request failed: {exc}", retryable=code in RETRYABLE) from None
 
     if license_blob is None:
         return web.json_response(LicenseReply(license=None))
@@ -3804,24 +3808,22 @@ def license_response(data: LicenseRequest, session: Any, session_id: str, reques
                 raise APIError(APIErrorCode.DRM_ERROR, e.message) from None
 
         custom = custom_drm(track)
+        cipher = server_keys.file_cipher(track)
+        if cipher is not None and (mode == "server_cdm" or cipher.key is not None):
+            try:
+                key = server_keys.file_key(session, track, title)
+            except APIError:
+                raise
+            except Exception as e:
+                code = named_code(e, APIErrorCode.SERVICE_ERROR)
+                message = redact_all(str(e)) or "Could not license the track"
+                raise APIError(code, message, retryable=code in RETRYABLE) from None
+            return web.json_response(LicenseReply(file_keys={track_id: str(key)}))
+
         if plugin_licensed(custom) and mode == "server_cdm":
             plugin_sources: dict[str, str] = {}
             keys = server_keys.plugin_keys(session, track, plugin_sources, title=title)
             return web.json_response(LicenseReply(keys=keys, vault_keys=list(plugin_sources), drm_type=custom.label))
-
-        cipher = whole_file_cipher(track)
-        if cipher is not None and (mode == "server_cdm" or cipher.key is not None):
-            if vault_only and cipher.key is None:
-                raise APIError(
-                    APIErrorCode.FORBIDDEN, "Server licensing is not enabled for this session on this service"
-                )
-            try:
-                key = cipher.content_key().hex()
-            except Exception as e:
-                raise APIError(
-                    APIErrorCode.SERVICE_ERROR, redact_all(str(e)) or "Could not license the track"
-                ) from None
-            return web.json_response(LicenseReply(file_keys={track_id: key}))
 
         if mode == "server_cdm":
             # The server's config.cdm mapping decides the DRM system, as in the batch path.
@@ -3878,7 +3880,12 @@ def license_response(data: LicenseRequest, session: Any, session_id: str, reques
                 pssh_b64 = None
 
         certificate = data.get("is_certificate") is True
-        if licensing.server_device and not certificate:
+        certificate_request = (
+            certificate
+            and drm_type == "widevine"
+            and challenge_b64 == base64.b64encode(WidevineCdm.service_certificate_challenge).decode("ascii")
+        )
+        if licensing.server_device and not certificate_request:
             denied = server_keys.live_licence_refusal(session, track)
             if denied:
                 raise denied
@@ -3924,7 +3931,10 @@ async def session_bad_key_handler(
     key = str(data.get("key") or "").lower()
     served_key, source = session.served_keys.get(kid, ("", ""))
     if not key or served_key.lower() != key:
-        log.warning(f"Session {sanitize_log(session_id[:12])} reported a bad content key it was never served: {kid}")
+        log.warning(
+            f"Session {sanitize_log(session_id[:12])} reported a bad content key it was never served: "
+            f"{sanitize_log(kid[:32])}"
+        )
         raise APIError(APIErrorCode.INVALID_INPUT, "This session was not served that KID:KEY pair")
     if source == "cdm":
         log.warning(f"Session {sanitize_log(session_id[:12])} reported a CDM key as bad, not flagged: {kid}")
@@ -4022,7 +4032,7 @@ async def session_delete_handler(session_id: str, request: web.Request | None = 
     from unshackle.core.api.session_store import get_session_store
 
     store = get_session_store()
-    ended = store.end_pending(session_id, caller_key(request), request.remote if request else None)
+    ended = store.end_pending(session_id, *session_holder(request))
     if ended and store.peek(session_id) is None:
         return web.json_response(SessionClosed(status="ok"))
     session = await get_validated_session(session_id, request, needs_channel=False)
@@ -4052,14 +4062,20 @@ async def session_channel_handler(session_id: str, request: web.Request) -> web.
     return ws
 
 
-def shared_key_client(request: web.Request) -> str | None:
+def session_holder(request: web.Request | None) -> tuple[str, str | None, str | None]:
+    """Who asks for a remote session, as ``holds`` compares it: the API key, the address and the shared-key member."""
+    return caller_key(request), request.remote if request else None, shared_key_client(request)
+
+
+def shared_key_client(request: web.Request | None) -> str | None:
     """The person behind a ``shared: true`` API key, from the ``X-Client-Id`` its gateway sets; None for other keys.
 
     Only a shared key reads the header, so a client that talks to the server directly cannot use it to pass a limit.
+    A shared key with no header gives "", which no member's remote session accepts.
     """
-    if not request_policy(request).shared:
+    if request is None or not request_policy(request).shared:
         return None
-    return request.headers.get("X-Client-Id", "")[:64] or None
+    return request.headers.get("X-Client-Id", "")[:64]
 
 
 async def tunnel_handler(request: web.Request) -> web.StreamResponse:

@@ -1,0 +1,23 @@
+# The mods theme: this fork's vibrant neon palette with the gradient banner,
+# gradient log messages and track labels it has always shipped with.
+author: unshackle-mods
+description: Mods theme, neon accents on a near-black background with a colourful banner.
+
+bg: "#12131c"
+text: "#ffffff"
+text2: "#a0aec0"
+black: "#1a1b26"
+bright_black: "#565f89"
+red: "#ff2a5f"
+green: "#00ff88"
+yellow: "#ffe600"
+blue: "#3894ff"
+pink: "#ff2a8d"
+cyan: "#00f0ff"
+gray: "#718096"
+bright_gray: "#cbd5e1"
+dark_gray: "#282a36"
+
+gradients:
+  direction: horizontal
+  banner: [pink, red, yellow, green, cyan, blue]

@@ -503,7 +503,8 @@ When an HLS playlist references a content key with an `EXT-X-KEY` tag, unshackle
 fetches the content key directly (from the given URI or an inline `data:` URL) and
 decrypts each segment in-process with AES-CBC. There is no device, no CDM, and no
 licence challenge, so you do not set anything up. unshackle decrypts such tracks
-automatically during download.
+automatically during download. Segments before the first `EXT-X-KEY` tag are clear, and unshackle
+keeps them as they are.
 
 The `EXT-X-KEY` URI must return a content key of exactly 16 bytes, or the download stops with an error.
 If a decrypted segment has no valid PKCS7 padding, unshackle keeps the output and
@@ -578,6 +579,10 @@ an `.m4a` file that keeps the coder delay.
 
 The client must know this cipher as well as the server: a client without it drops the DRM entry without a
 log and saves the encrypted file.
+
+An export holds the content key of the cipher on the entry of its track, with the IV, the signature and the
+length of the header, because the cipher has no key ID for the shared `keys` pool. An import decrypts the file
+with that content key and sends no challenge. An export from an older unshackle holds no such entry.
 
 ## Widevine and PlayReady on the same title
 
@@ -662,6 +667,12 @@ merged file once. The README of each plugin gives its device files, its tools an
   its [`cdm`](#selecting-which-device-to-use-the-cdm-config) entry names no device of that system.
   To use another device, name it under the plugin id in the `cdm` mapping, as you name a device
   under `widevine`.
+- **Binaries:** a plugin can carry a binary for each OS and CPU, as `bin/<platform>/<name>`, with the
+  SHA-256 of each binary in its `binaries.json`. The plugin gets it from
+  `unshackle.core.plugins.bundled_tool(__name__, "<name>")`, which gives None when there is no binary
+  for this machine. A plugin folder runs the binary in place. A zip cannot run a member, so unshackle
+  extracts it once to `<directories.cache>/<plugin id>/<first 16 characters of the SHA-256>/`.
+  A binary that does not match its SHA-256 does not run: unshackle logs one warning.
 - **`--remote`:** the server and each client must load the same plugin, except a plugin that licenses through
   the service (see **Service licence**). When a client opens a
   remote session, it sends the id and the version of each plugin it loads. For a plugin device, it also sends
@@ -676,7 +687,8 @@ merged file once. The README of each plugin gives its device files, its tools an
   In a remote session that the client's device licenses, the service on the server reads the
   values that the client sent, so it picks the data that the client's device can license.
   In a remote session that uses the server CDM, the server licenses a plugin DRM that licenses locally
-  with its own plugin device, under the licence cap of the API key. With `--cdm-only`, in a session
+  with its own plugin device, under the licence cap of the API key, and stores the content key in its
+  [key vaults](vaults.md). With `--cdm-only`, in a remote session
   that the client licenses, and for a track above the cap, the client licenses with its own plugin
   device. The plugin data can be bound to the device that the service on the server read, so a
   different client device can fail to read it.
@@ -714,7 +726,9 @@ merged file once. The README of each plugin gives its device files, its tools an
   segment under the init segment of an encrypted segment stops the track with one line, as for the bridge.
 - **Service licence over `--remote`:** the server licenses such a track in a server-CDM remote session, after
   its vaults and under the licence cap, with one licence for each pair of key tag and init segment key ID, and
-  sends only the KIDs and the content keys. The key ID of a pair is that of the `tenc` box of the init segment.
+  sends only the KIDs and the content keys. The server stores each content key in its [key vaults](vaults.md),
+  so the next remote session gets it from there with no licence. A content key with a stand-in KID goes to no
+  vault. The key ID of a pair is that of the `tenc` box of the init segment.
   When the `tenc` key ID is all zeros and the playlist has exactly one key tag of the plugin, the `pssh` boxes
   of the init segment name it. An init segment that names no key ID stops the track with
   `The init segment of track <id> names no Key ID for its <label> key tag`, as on the machine that runs the
@@ -733,6 +747,12 @@ merged file once. The README of each plugin gives its device files, its tools an
   `keys` pool, because other tools match that pool by the key ID of the media. An import reads the media
   playlist again and gives the content key and the IV to each track with a key tag of that URI. It then decrypts
   with no licence and no plugin. A stand-in content key that no key tag names is not used.
+- **Whole-file cipher:** a plugin whose cipher is AES-128-CTR over the whole file of a track can declare
+  that unshackle decrypts it as a [whole-file cipher](#clearkey-over-a-whole-file-aes-ctr). The service licenses
+  it once, at the licence step. The track has no key ID, so no vault and no run cache gets its content key.
+  Over `--remote` the track list carries the cipher with no content key, the server licenses it through the
+  service under the licence cap, and a client with no plugin decrypts the file. An export holds the cipher with
+  its content key, so an import needs no plugin either.
 - **Decode check:** FFmpeg checks the content key of a plugin DRM that a plugin device or the service
   licenses after the merge, as for a vault key. A content key that does not decode stops the track (see
   [Vaults](vaults.md#wrong-keys-from-a-poisoned-vault)).

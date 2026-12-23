@@ -41,8 +41,8 @@ from unshackle.core.utils.redact import redact_all
 Utility functions for the unshackle media archival tool.
 
 This module provides various utility functions including:
-- Font discovery and fallback system for subtitle rendering
-- Cross-platform system font scanning with Windows → Linux font family mapping
+- Font discovery for subtitle rendering, with metric-compatible substitutes
+- Cross-platform system font scanning
 - IP geolocation with caching and provider rotation
 - Language matching utilities
 - MP4/ISOBMFF box parsing
@@ -50,13 +50,15 @@ This module provides various utility functions including:
 - Structured JSON debug logging
 
 Font System:
-    The font subsystem enables cross-platform font discovery for ASS/SSA subtitles.
-    On Linux, it scans standard font directories and maps Windows font names (Arial,
-    Times New Roman) to their Linux equivalents (Liberation Sans, Liberation Serif).
+    The font subsystem finds the installed fonts that an ASS/SSA subtitle names. Windows, Linux and
+    macOS use one index of each face. When a font is missing, it takes only a metric-compatible
+    substitute that the renderer uses in its place (Liberation Sans for Arial). A missing script font of
+    SCRIPT_FONTS gets subset copies of installed fonts that cover its text, renamed to it.
 
 Main Font Functions:
-    - get_system_fonts(): Discover installed fonts across platforms
-    - find_font_with_fallbacks(): Match fonts with intelligent fallback strategies
+    - get_system_fonts(): Index the installed fonts by family, full and PostScript name
+    - find_font_with_fallbacks(): Find the index key of a font name, or of its substitute
+    - subset_covering_fonts(): Write renamed subsets of the installed fonts that cover a script font's text
     - suggest_font_packages(): Recommend packages to install for missing fonts
 """
 
@@ -202,10 +204,7 @@ def claim_path(path: Path, held: Path | None = None) -> Path:
 
 def is_close_match(language: str | Language, languages: Sequence[str | Language | None]) -> bool:
     """Examine whether a language closely matches any of the given languages."""
-    languages = [x for x in languages if x]
-    if not languages:
-        return False
-    return closest_match(language, list(map(str, languages)))[1] <= LANGUAGE_MAX_DISTANCE
+    return _match_within(language, languages, LANGUAGE_MAX_DISTANCE)
 
 
 def valid_language(language: Any) -> str | None:
@@ -298,10 +297,15 @@ def language_name(language: Language) -> str | None:
 
 def is_exact_match(language: str | Language, languages: Sequence[str | Language | None]) -> bool:
     """Examine whether a language exactly matches any of the given languages."""
+    return _match_within(language, languages, LANGUAGE_EXACT_DISTANCE)
+
+
+def _match_within(language: str | Language, languages: Sequence[str | Language | None], distance: int) -> bool:
+    """Examine whether the closest of the given languages is at most ``distance`` from a language."""
     languages = [x for x in languages if x]
     if not languages:
         return False
-    return closest_match(language, list(map(str, languages)))[1] <= LANGUAGE_EXACT_DISTANCE
+    return closest_match(language, list(map(str, languages)))[1] <= distance
 
 
 def partition_exclusions(tokens: Sequence[str] | None) -> tuple[list[str], list[str]]:
@@ -792,9 +796,9 @@ def get_free_port() -> int:
 
 def get_extension(value: str | Path | ParseResult) -> str | None:
     """
-    Get a URL or Path file extension/suffix.
+    Get a URL or Path file extension/suffix, or None when it is not plain letters and digits.
 
-    Note: The returned value will begin with `.`.
+    Note: The returned value will begin with `.`. It names local files, and a manifest chooses the URL.
     """
     if isinstance(value, ParseResult):
         value_parsed = value
@@ -805,16 +809,16 @@ def get_extension(value: str | Path | ParseResult) -> str | None:
 
     if value_parsed.path:
         ext = os.path.splitext(value_parsed.path)[1]
-        if ext and ext != ".":
+        if re.fullmatch(r"\.[A-Za-z0-9]{1,16}", ext):
             return ext
     return None
 
 
-def extract_font_families(font_path: Path) -> dict[str, int]:
-    """Each family name of a TTF/OTF font or of the fonts in a TTC/OTC collection, with the distance of its face from
-    a regular upright one (0 for Regular, higher for bold, light and italic faces); empty when the file is unreadable.
+def extract_font_faces(font_path: Path) -> list[tuple[list[str], list[str], int, int]]:
+    """Each face of a TTF/OTF font or of the fonts in a TTC/OTC collection: its family names, its full and PostScript
+    names, its head.macStyle bold (1) and italic (2) bits and its weight; empty when the file is unreadable.
 
-    The English name comes first. The other Windows names of the family count too, as libass matches each of them.
+    The English names come first. The other Windows names count too, as libass matches each of them.
     """
     # Suppress verbose fontTools logging during font table parsing
     import io
@@ -826,59 +830,82 @@ def extract_font_families(font_path: Path) -> dict[str, int]:
     stderr_backup = sys.stderr
     sys.stderr = io.StringIO()
 
-    families: dict[str, int] = {}
+    faces: list[tuple[list[str], list[str], int, int]] = []
     try:
         if font_path.suffix.lower() in (".ttc", ".otc"):
             fonts = ttLib.TTCollection(font_path, lazy=True).fonts
         else:
             fonts = [ttLib.TTFont(font_path, lazy=True)]
         for font in fonts:
-            style = font["head"].macStyle
+            style = font["head"].macStyle & 3
             weight = font["OS/2"].usWeightClass if "OS/2" in font else (700 if style & 1 else 400)
-            distance = abs(weight - 400) + (1000 if style & 2 else 0)
             names = font["name"]
-            windows = (r.toUnicode() for r in names.names if r.nameID == 1 and r.platformID == 3)
-            for family in (names.getDebugName(1), *windows):
-                if family:
-                    families[family] = min(distance, families.get(family, distance))
+            windows = [(r.nameID, r.toUnicode()) for r in names.names if r.platformID == 3 and r.nameID in (1, 4, 6)]
+            families = [names.getDebugName(1), *(name for i, name in windows if i == 1)]
+            full_names = [names.getDebugName(4), names.getDebugName(6), *(name for i, name in windows if i != 1)]
+            faces.append(([n for n in families if n], [n for n in full_names if n], style, weight))
     except Exception:
         pass
     finally:
         sys.stderr = stderr_backup
 
-    return families
+    return faces
 
 
 WINDOWS_FONTS_DIR = Path(r"C:\Windows\Fonts")
 FONT_SUFFIXES = frozenset({".ttf", ".otf", ".ttc", ".otc"})
 
 
-def add_font_families(fonts: dict[str, Path], files: Iterable[Path]) -> None:
-    """Key each font file by the family names inside it, the face nearest to Regular first; no key is replaced."""
-    faces = sorted(
-        ((distance, family, path) for path in files for family, distance in extract_font_families(path).items()),
-        key=lambda face: face[0],
-    )
-    for _, family, path in faces:
-        fonts.setdefault(family, path)
+def index_fonts(files: Iterable[Path]) -> dict[str, dict[int, Path]]:
+    """Map each family name to its file for each style (0 regular, 1 bold, 2 italic, 3 bold italic), and each full
+    and PostScript name to the file of that face under its own style.
+
+    A style and a full name keep the face nearest to weight 400, or 700 when bold, and the first file on a tie.
+    Family names win over the same full name.
+    """
+    slots: dict[str, dict[int, tuple[int, Path]]] = {}
+    faces: dict[str, tuple[int, int, Path]] = {}
+    for path in files:
+        for families, full_names, style, weight in extract_font_faces(path):
+            distance = abs(weight - (700 if style & 1 else 400))
+            for family in families:
+                best = slots.setdefault(family, {}).get(style)
+                if best is None or distance < best[0]:
+                    slots[family][style] = (distance, path)
+            for name in full_names:
+                if name not in faces or distance < faces[name][0]:
+                    faces[name] = (distance, style, path)
+    fonts = {family: {style: slot[style][1] for style in sorted(slot)} for family, slot in slots.items()}
+    for name, (_, style, path) in faces.items():
+        fonts.setdefault(name, {style: path})
+    return fonts
 
 
-def get_windows_fonts() -> dict[str, Path]:
+def pick_faces(faces: dict[int, Path], styles: set[int]) -> list[Path]:
+    """The files of the wanted styles of a font, or every file it has when one is not there: the renderer builds the
+    missing face from another."""
+    if styles <= faces.keys():
+        return list(dict.fromkeys(faces[style] for style in sorted(styles)))
+    return list(dict.fromkeys(faces.values()))
+
+
+def get_windows_fonts() -> dict[str, dict[int, Path]]:
     """
     Get the fonts installed for all users and for the current user from the Windows registry.
 
     Only TrueType and OpenType files that exist are kept: a bitmap font cannot be attached, and a per-user entry
-    can outlive its file. Each font is also listed under the family name in its file, because a registry name
-    can differ from it (``GandhiSansPL-Bold`` for the family ``Gandhi Sans PL``).
+    can outlive its file. The index takes the names inside each file, because a registry name can differ from them
+    (``GandhiSansPL-Bold`` for the family ``Gandhi Sans PL``). A registry name finds its own file when no name
+    inside a font is the same.
 
     Returns:
-        Dictionary mapping font family names to their file paths
+        The font index of ``index_fonts``
     """
     if sys.platform != "win32":
         raise OSError("Windows font registry is only available on Windows")
     import winreg
 
-    fonts: dict[str, Path] = {}
+    registered: dict[str, Path] = {}
     for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
         try:
             key = winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts", 0, winreg.KEY_READ)
@@ -891,140 +918,260 @@ def get_windows_fonts() -> dict[str, Path]:
                     continue
                 path = Path(WINDOWS_FONTS_DIR, filename)
                 if path.suffix.lower() in FONT_SUFFIXES and path.is_file():
-                    fonts.setdefault(name.replace(" (TrueType)", ""), path)
-    add_font_families(fonts, dict.fromkeys(fonts.values()))
+                    registered.setdefault(name.replace(" (TrueType)", ""), path)
+    fonts = index_fonts(dict.fromkeys(registered.values()))
+    for name, path in registered.items():
+        fonts.setdefault(name, {0: path})
     return fonts
 
 
-def scan_font_directory(font_dir: Path, fonts: dict[str, Path]) -> None:
-    """Add the fonts under a directory to ``fonts``."""
-    add_font_families(fonts, (path for path in font_dir.rglob("*") if path.suffix.lower() in FONT_SUFFIXES))
+UNIX_FONT_DIRS = (
+    "/usr/share/fonts",
+    "/usr/local/share/fonts",
+    "~/.fonts",
+    "~/.local/share/fonts",
+    "/System/Library/Fonts",
+    "/Library/Fonts",
+    "~/Library/Fonts",
+)
 
 
-def get_unix_fonts() -> dict[str, Path]:
+def get_unix_fonts() -> dict[str, dict[int, Path]]:
     """
-    Get fonts from Linux/macOS standard directories.
+    Get fonts from Linux/macOS standard directories, also through linked folders; each folder is read once, so a
+    link loop ends.
 
     Returns:
-        Dictionary mapping font family names to their file paths
+        The font index of ``index_fonts``
     """
     log = logging.getLogger("get_system_fonts")
-    fonts: dict[str, Path] = {}
+    files: list[Path] = []
+    seen: set[str] = set()
 
-    font_dirs = [
-        Path("/usr/share/fonts"),
-        Path("/usr/local/share/fonts"),
-        Path.home() / ".fonts",
-        Path.home() / ".local/share/fonts",
-        Path("/System/Library/Fonts"),
-        Path("/Library/Fonts"),
-        Path.home() / "Library/Fonts",
-    ]
-
-    for font_dir in font_dirs:
-        if not font_dir.exists():
+    for font_dir in (Path(name).expanduser() for name in UNIX_FONT_DIRS):
+        if not font_dir.is_dir():
             continue
-
-        try:
-            scan_font_directory(font_dir, fonts)
-        except Exception as e:
-            log.warning(f"Failed to scan {font_dir}: {e}")
-    return fonts
+        for root, folders, names in os.walk(
+            font_dir, followlinks=True, onerror=lambda e: log.warning(f"Failed to scan {e.filename}: {e.strerror}")
+        ):
+            if (real := os.path.realpath(root)) in seen:
+                folders.clear()
+                continue
+            seen.add(real)
+            files += (Path(root, name) for name in names if Path(name).suffix.lower() in FONT_SUFFIXES)
+    return index_fonts(files)
 
 
 @cache
-def get_system_fonts() -> dict[str, Path]:
+def get_system_fonts() -> dict[str, dict[int, Path]]:
     """
-    Get system fonts as a mapping of font family names to font file paths, scanned once per process.
+    Get the index of the system fonts, scanned once per process.
 
     On Windows: Uses registry to get font display names
     On Linux/macOS: Scans standard font directories and extracts family names using fontTools
 
     Returns:
-        Dictionary mapping font family names to their file paths
+        The font index of ``index_fonts``
     """
     if sys.platform == "win32":
         return get_windows_fonts()
     return get_unix_fonts()
 
 
-# Common Windows font names mapped to their Linux equivalents
-# Ordered by preference (first match is used)
 FONT_ALIASES = {
-    "Arial": ["Liberation Sans", "DejaVu Sans", "Nimbus Sans", "FreeSans"],
-    "Arial Black": ["Liberation Sans", "DejaVu Sans", "Nimbus Sans"],
-    "Arial Bold": ["Liberation Sans", "DejaVu Sans"],
-    "Arial Unicode MS": ["DejaVu Sans", "Noto Sans", "FreeSans"],
-    "Times New Roman": ["Liberation Serif", "DejaVu Serif", "Nimbus Roman", "FreeSerif"],
-    "Courier New": ["Liberation Mono", "DejaVu Sans Mono", "Nimbus Mono PS", "FreeMono"],
-    "Comic Sans MS": ["Comic Neue", "Comic Relief", "DejaVu Sans"],
-    "Georgia": ["Gelasio", "DejaVu Serif", "Liberation Serif"],
-    "Impact": ["Impact", "Anton", "Liberation Sans"],
-    "Trebuchet MS": ["Ubuntu", "DejaVu Sans", "Liberation Sans"],
-    "Verdana": ["DejaVu Sans", "Bitstream Vera Sans", "Liberation Sans"],
-    "Tahoma": ["DejaVu Sans", "Liberation Sans"],
-    "Adobe Arabic": ["Noto Sans Arabic", "DejaVu Sans"],
-    "Noto Sans Thai": ["Noto Sans Thai", "Noto Sans"],
+    "arial": ["Liberation Sans", "Arimo"],
+    "times new roman": ["Liberation Serif", "Tinos"],
+    "courier new": ["Liberation Mono", "Cousine"],
+    "georgia": ["Gelasio"],
+    "calibri": ["Carlito"],
+    "cambria": ["Caladea"],
 }
 
 
-def find_case_insensitive(font_name: str, fonts: dict[str, Path]) -> Path | None:
+def find_case_insensitive(font_name: str, fonts: Iterable[str]) -> str | None:
     """
     Find a font by a case-insensitive name.
 
     Args:
-        font_name: Font family name to find
-        fonts: Dictionary of available fonts
+        font_name: Font name to find
+        fonts: The font index
 
     Returns:
-        Path to matched font, or None if not found
+        The matched index key, or None if not found
     """
     font_lower = font_name.lower()
-    for name, path in fonts.items():
-        if name.lower() == font_lower:
-            return path
-    return None
+    return next((name for name in fonts if name.lower() == font_lower), None)
 
 
-def find_font_with_fallbacks(font_name: str, system_fonts: dict[str, Path]) -> Path | None:
+def find_font_with_fallbacks(font_name: str, system_fonts: dict[str, dict[int, Path]]) -> str | None:
     """
-    Find a font by name, with intelligent fallbacks.
-
-    Tries multiple strategies in order:
-    1. Exact name (case-sensitive)
-    2. Exact name (case-insensitive)
-    3. Alias lookup (Windows → Linux font equivalents)
-    4. Partial or prefix name
+    Find a font by name: the exact name, the name without regard to case, then a metric-compatible substitute.
 
     Args:
-        font_name: The requested font family name (e.g., "Arial", "Times New Roman")
-        system_fonts: Dictionary of available fonts (family name → path)
+        font_name: The requested font name (e.g., "Arial", "Times New Roman Bold")
+        system_fonts: The font index of ``index_fonts``
 
     Returns:
-        Path to the matched font file, or None when no font matches
+        The matched index key, or None when no font matches
     """
     if not system_fonts:
         return None
 
     if font_name in system_fonts:
-        return system_fonts[font_name]
+        return font_name
 
     if result := find_case_insensitive(font_name, system_fonts):
         return result
 
-    if font_name in FONT_ALIASES:
-        for alias in FONT_ALIASES[font_name]:
-            if alias in system_fonts:
-                return system_fonts[alias]
-            if result := find_case_insensitive(alias, system_fonts):
-                return result
+    return next(
+        (
+            key
+            for alias in FONT_ALIASES.get(font_name.lower(), [])
+            if (key := find_case_insensitive(alias, system_fonts))
+        ),
+        None,
+    )
 
-    font_name_lower = font_name.lower()
-    for name, path in system_fonts.items():
-        if name.lower().startswith(font_name_lower):
-            return path
 
-    return None
+SCRIPT_FONTS = {
+    "adobe arabic": ["Noto Sans Arabic"],
+    "arial unicode ms": ["Noto Sans", "Noto Sans CJK SC"],
+    "noto sans thai": ["Noto Sans Thai", "Leelawadee UI"],
+    "noto sans kr": ["Noto Sans CJK KR", "Malgun Gothic"],
+}
+"""Script fonts that are rarely installed, with the families that cover their text best. A missing one gets subset
+copies of these families and then of COVERING_FONTS under its own name: libass ignores a covering font under the name
+of that font."""
+
+COVERING_FONTS = (
+    "Noto Sans",
+    "Noto Sans Arabic",
+    "Noto Sans Thai",
+    "Noto Sans CJK SC",
+    "Noto Sans CJK KR",
+    "Segoe UI",
+    "Leelawadee UI",
+    "Microsoft YaHei",
+    "Malgun Gothic",
+    "Tahoma",
+    "Geeza Pro",
+    "Thonburi",
+    "PingFang SC",
+    "Apple SD Gothic Neo",
+    "DejaVu Sans",
+)
+
+MATCHED_NAME_IDS = frozenset({1, 2, 3, 4, 6, 16, 18, 20, 21, 25})
+"""The name IDs that a renderer can match a font by, and the style name that goes with the family name."""
+
+
+def open_face(path: Path, family: str) -> ttLib.TTFont:
+    """The font of a file, or the face of a TTC/OTC collection that has the family or full name, else its first."""
+    if path.suffix.lower() not in (".ttc", ".otc"):
+        return ttLib.TTFont(path)
+    faces = (
+        {name.lower() for name in families + full_names} for families, full_names, _, _ in extract_font_faces(path)
+    )
+    return ttLib.TTFont(path, fontNumber=next((n for n, found in enumerate(faces) if family.lower() in found), 0))
+
+
+def save_renamed_subset(font: ttLib.TTFont, unicodes: set[int], name: str, folder: Path) -> Path:
+    """Save the glyphs of the characters with all layout features and the style bits, under the family ``name`` and
+    a PostScript name of its own, to a new file in the folder. A variable font becomes its regular instance: libass
+    draws an attached variable font at its default instance."""
+    from fontTools import subset
+    from fontTools.varLib import instancer
+
+    options = subset.Options(
+        layout_features=["*"],
+        name_IDs=["*"],
+        name_languages=["*"],
+        legacy_kern=True,
+        notdef_outline=True,
+        prune_codepage_ranges=False,
+    )
+    subsetter = subset.Subsetter(options)
+    subsetter.populate(unicodes=unicodes)
+    subsetter.subset(font)
+    if "fvar" in font:
+        font = instancer.instantiateVariableFont(
+            font,
+            {
+                axis.axisTag: min(max(400, axis.minValue), axis.maxValue) if axis.axisTag == "wght" else None
+                for axis in font["fvar"].axes
+            },
+        )
+
+    cff = "CFF " in font
+    path = folder / f"{uuid4().hex}{'.otf' if cff or 'CFF2' in font else '.ttf'}"
+    style = ("Regular", "Bold", "Italic", "Bold Italic")[font["head"].macStyle & 3]
+    full_name = name if style == "Regular" else f"{name} {style}"
+    ps_name = f"{re.sub(r'[^A-Za-z0-9]', '', name)[:40]}-{path.stem[:16]}"
+    table = font["name"]
+    table.names = [record for record in table.names if record.nameID not in MATCHED_NAME_IDS]
+    for name_id, value in ((1, name), (2, style), (4, full_name), (6, ps_name)):
+        table.setName(value, name_id, 3, 1, 0x409)
+    if cff:
+        top = font["CFF "].cff
+        top.fontNames = [ps_name]
+        top.topDictIndex[0].FamilyName = name
+        top.topDictIndex[0].FullName = full_name
+    folder.mkdir(parents=True, exist_ok=True)
+    font.save(path)
+    return path
+
+
+def subset_covering_fonts(
+    name: str, styles: set[int], chars: Iterable[str], system_fonts: dict[str, dict[int, Path]], folder: Path
+) -> tuple[dict[str, list[Path]], set[str]]:
+    """
+    Write subset copies of the installed fonts that draw the characters, renamed to a missing script font of
+    SCRIPT_FONTS; nothing for another name.
+
+    The families of the script font come first, then COVERING_FONTS. Each family in order gets only the characters
+    that the families before it do not have: libass takes the next file of a family for a glyph that the first one
+    does not have. The compatibility decomposition of each character
+    goes in too, because a shaper splits some characters, such as the Thai vowel U+0E33, before it looks up the glyphs.
+    The function skips a file that it cannot subset.
+
+    Args:
+        name: The requested font name
+        styles: The wanted styles of ``pick_faces``
+        chars: The characters that the subtitles draw in the font
+        system_fonts: The font index of ``index_fonts``
+        folder: Where the copies go
+
+    Returns:
+        The copies of each source family, empty when no installed font has one of the characters, and the visible
+        characters that no installed font has
+    """
+
+    def visible(codes: set[int]) -> set[str]:
+        return {chr(code) for code in codes if unicodedata.category(chr(code))[0] not in "CZ"}
+
+    made: dict[str, list[Path]] = {}
+    if name.lower() not in SCRIPT_FONTS:
+        return made, set()
+    wanted = {ord(char) for char in chars}
+    left = {ord(part) for char in chars for part in char + unicodedata.normalize("NFKD", char)} - {32}
+    for family in dict.fromkeys([*SCRIPT_FONTS[name.lower()], *COVERING_FONTS]):
+        if not visible(left):
+            break
+        if not (key := find_case_insensitive(family, system_fonts)):
+            continue
+        covered: set[int] = set()
+        for path in pick_faces(system_fonts[key], styles):
+            try:
+                font = open_face(path, family)
+                cmap = set(font.getBestCmap() or ())
+                if have := left & cmap:
+                    copy = save_renamed_subset(font, have | {32}, name, folder)
+                    made.setdefault(key, []).append(copy)
+                covered |= cmap
+            except Exception as e:
+                logging.getLogger("fonts").warning(f"Font file {path} could not be subset: {e}")
+        left -= covered
+    return made, visible(wanted & left)
 
 
 # Mapping of font families to system packages that provide them
@@ -1032,6 +1179,14 @@ FONT_PACKAGES: dict[str, dict[str, Any]] = {
     "liberation": {
         "debian": "fonts-liberation fonts-liberation2",
         "fonts": ["Liberation Sans", "Liberation Serif", "Liberation Mono"],
+    },
+    "carlito": {
+        "debian": "fonts-crosextra-carlito",
+        "fonts": ["Carlito"],
+    },
+    "caladea": {
+        "debian": "fonts-crosextra-caladea",
+        "fonts": ["Caladea"],
     },
     "dejavu": {
         "debian": "fonts-dejavu fonts-dejavu-core fonts-dejavu-extra",
@@ -1041,35 +1196,65 @@ FONT_PACKAGES: dict[str, dict[str, Any]] = {
         "debian": "fonts-noto fonts-noto-core",
         "fonts": ["Noto Sans", "Noto Serif", "Noto Sans Mono", "Noto Sans Arabic", "Noto Sans Thai"],
     },
+    "noto-cjk": {
+        "debian": "fonts-noto-cjk",
+        "fonts": ["Noto Sans CJK SC", "Noto Sans CJK KR"],
+    },
     "ubuntu": {
         "debian": "fonts-ubuntu",
         "fonts": ["Ubuntu", "Ubuntu Mono"],
     },
+    "mscorefonts": {
+        "debian": "ttf-mscorefonts-installer",
+        "fonts": [
+            "Andale Mono",
+            "Arial",
+            "Arial Black",
+            "Comic Sans MS",
+            "Courier New",
+            "Georgia",
+            "Impact",
+            "Times New Roman",
+            "Trebuchet MS",
+            "Verdana",
+            "Webdings",
+        ],
+    },
 }
+FONT_STYLE_WORDS = frozenset({"regular", "bold", "italic", "oblique"})
+
+
+def strip_style_words(font_name: str) -> str:
+    """The font name without its trailing style words: "Georgia" for "Georgia Bold Italic"."""
+    words = font_name.split()
+    while len(words) > 1 and words[-1].lower() in FONT_STYLE_WORDS:
+        words.pop()
+    return " ".join(words)
 
 
 def suggest_font_packages(missing_fonts: list[str]) -> dict[str, list[str]]:
     """
     Suggest system packages to install for missing fonts.
 
+    A package that gives the missing font itself counts too, also for a full name such as "Georgia Bold".
+
     Args:
-        missing_fonts: List of font family names that could not be found
+        missing_fonts: List of font names that could not be found
 
     Returns:
         Dictionary mapping package names to lists of fonts they would give
     """
     suggestions: dict[str, list[str]] = {}
 
-    # Check which fonts from aliases would help
-    needed_aliases = set()
+    wanted = {strip_style_words(font).lower() for font in missing_fonts}
     for font in missing_fonts:
-        if font in FONT_ALIASES:
-            needed_aliases.update(FONT_ALIASES[font])
+        wanted.update(alias.lower() for alias in FONT_ALIASES.get(font.lower(), []))
+        wanted.update(family.lower() for family in SCRIPT_FONTS.get(font.lower(), []))
 
     # Map needed aliases to packages
     for package_info in FONT_PACKAGES.values():
         provided_fonts = package_info["fonts"]
-        matching_fonts = [f for f in provided_fonts if f in needed_aliases]
+        matching_fonts = [f for f in provided_fonts if f.lower() in wanted]
         if matching_fonts:
             suggestions[package_info["debian"]] = matching_fonts
 

@@ -12,6 +12,7 @@ from copy import copy
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -44,6 +45,8 @@ from unshackle.core.tracks.segment_store import SegmentStore
 from unshackle.core.utilities import language_name, log_event
 from unshackle.core.utils import run_proxy
 from unshackle.core.utils.subprocess import run_tool
+
+SAFE_FILE_ID = re.compile(r"(?!\.)[A-Za-z0-9._-]{1,128}(?<!\.)")
 
 DRM_PREFERENCE_TYPES: dict[str, type[Widevine] | type[PlayReady]] = {
     "wv": Widevine,
@@ -404,6 +407,26 @@ class DownloadContext:
     fairplay_bridge: bool = False
     """The service has a FairPlay bridge hook, so the HLS step may license a FairPlay-only track as PlayReady or Widevine."""
 
+    def span_licence(self, track: "Track", span_drms: list[DRM_T] | None) -> Callable | None:
+        """The licence callback for one content key span of `track`; None keeps the DRM of the track.
+
+        For each call `track.drm` is `span_drms`, the DRM objects that are alternatives for the span, because
+        content-key resolution, the server request, the challenge relay and the service callback all read it there.
+        Not for two threads that license the same track at the same time.
+        """
+        licence = self.license_widevine
+        if licence is None or span_drms is None:
+            return licence
+
+        def license_span(drm: DRM_T, track_kid: UUID | None = None) -> None:
+            held, track.drm = track.drm, span_drms
+            try:
+                licence(drm, track_kid=track_kid)
+            finally:
+                track.drm = held
+
+        return license_span
+
     def ensure_session(self) -> AnySession:
         """Return the HTTP session, or a new ``Session`` if none was set."""
         session = self.session
@@ -596,6 +619,17 @@ class Track:
 
     def __eq__(self, other: Any) -> bool:
         return isinstance(other, Track) and self.id == other.id
+
+    @property
+    def file_id(self) -> str:
+        """The id as a part of a file name: a short id of plain characters as it is, another one as a hash.
+
+        A service or a remote server chooses the id, so a path never takes ``id`` itself.
+        """
+        id_ = str(self.id)
+        if SAFE_FILE_ID.fullmatch(id_):
+            return id_
+        return sha256(id_.encode("utf-8", "surrogatepass")).hexdigest()[:32]
 
     @property
     def language(self) -> Language:
@@ -817,7 +851,7 @@ class Track:
             proxy = proxy_download
 
         track_type = self.__class__.__name__
-        save_path = config.directories.temp / f"{track_type}_{self.id}.mp4"
+        save_path = config.directories.temp / f"{track_type}_{self.file_id}.mp4"
         if isinstance(self, Subtitle):
             assert self.codec
             save_path = save_path.with_suffix(f".{self.codec.extension}")
@@ -1197,7 +1231,7 @@ class Track:
             if not re.match(r"^\d+-\d+$", byte_range):
                 raise ValueError(f"The value of byte_range is unrecognized: '{byte_range}'")
             start, end = byte_range.split("-")
-            if start > end:
+            if int(start) > int(end):
                 raise ValueError(f"The start range cannot be greater than the end range: {start}>{end}")
         else:
             size_test = unrecorded(session, "head", url)

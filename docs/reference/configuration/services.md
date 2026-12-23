@@ -18,7 +18,9 @@ Per-service configuration, keyed by the service tag in any case (for example `EX
   [`dl`](download.md#dl) block. A service's own options go in the global `dl` block, see
   [service option defaults](download.md#service-option-defaults). Set `remote: true` to send the `dl` and `search` runs of that
   service to a [remote server](#remote_services) without `--remote`. Add `server` to select one of
-  several servers. On the command line, `--local` and `--server` override these keys. A REST API job ignores both keys.
+  several servers, and `local_proxy: true` to also
+  [send the server's requests through your machine](../../guide/proxies-and-vpn.md#send-the-servers-requests-through-your-machine).
+  On the command line, `--local` and `--server` override these keys. A REST API job ignores these keys.
   A REST API job takes the other keys that it accepts as download parameters as its defaults,
   above the `serve` defaults and below the values that the request sends.
   See [making a service remote by default](../../guide/remote-sessions.md#making-a-service-remote-by-default).
@@ -159,6 +161,11 @@ run stops with one line: `Remote server <url> rejected the API key (HTTP 401)`. 
 does not answer, `dl --remote` keeps a service command with no service options, so `--help` still
 works.
 
+The API key goes only to the host in `url`. When the server redirects to a different host, port or
+scheme, the new host gets no API key, and unshackle refuses a redirect that would send a login
+again. A redirect from `http` to `https` on the default ports keeps the API key. Set `url` to the
+final address.
+
 `timeout` is the time in seconds that the client waits for data from the server. The
 default is `120`. The server sends a heartbeat every 30 seconds while it gets titles, tracks
 or licences, so a slow service does not cause a timeout. Give a number of seconds. With a
@@ -189,7 +196,7 @@ is the [Server](../../dev/rest-api/index.md) section of the user guide. These ar
 | `remote_only` | bool | `false` | Expose only the [remote session routes](../../dev/rest-api/remote-sessions.md#routes) and disable the rest of the REST API. |
 | `dashboard` | dict | *(unset)* | Server dashboard: `key` is the API key for the read-only `/api/dashboard/` endpoints (status, remote sessions, remote session logs, jobs, keys, services, health, logs, SSE events). Unset leaves those routes unregistered, and a reload that removes the key makes them answer `404`. See [dashboard endpoints](../../dev/rest-api/dashboard.md). |
 | `session_ttl` | int (s) | `300` | Seconds a remote session can stay idle before it expires. An open session channel, or a request that works on the remote session, keeps it from expiring, so it does not expire during a long download. A remote session that still logs in can stay idle for the larger of this value and 600 seconds. A client that closes or loses its channel and does not come back loses its remote session sooner: see [Client presence](../../dev/rest-api/remote-sessions.md#client-presence). |
-| `max_sessions` | int or null | `100` | Maximum concurrent remote sessions. At the cap, a new remote session ends one: the server picks first among the remote sessions that no request works on, then among those of the API key that holds the most, and takes the least recently used. Set it to `null` or `0` for no limit, which is also what `/api/dashboard/status` then reports, so a dashboard can tell "no cap" from a cap that happens to sit at the default. |
+| `max_sessions` | int or null | `100` | Maximum concurrent remote sessions. At the cap, a new remote session ends one: the server picks first among the remote sessions that no request works on, then among those of the API key that holds the most (on an API key with `shared: true`, of the person that holds the most), and takes the least recently used. Set it to `null` or `0` for no limit, which is also what `/api/dashboard/status` then reports, so a dashboard can tell "no cap" from a cap that happens to sit at the default. |
 | `history_limit` | int | `100` | How many finished jobs to retain in history. |
 | `compression_level` | int | `1` | gzip level for responses to a client that takes neither zstd nor brotli. Any level above `0` gives the same zstd and brotli output: the level sets gzip only. `0` turns off response compression. |
 | `services_refresh_interval` | int (s) | `0` | How often the server pulls the git-backed service repositories in `directories.services` and hot-reloads the services that changed. `0` turns it off. A service with a running or queued job, or a live remote session, is staged and swaps to the new code as soon as its last job and session finish. |
@@ -328,8 +335,10 @@ cache.
 `admin` is a boolean that lets the API key run the maintenance endpoints (clear-cache, clear-temp, refresh-services). It is `false` unless the entry sets it. Keys that have no `users` entry, such as `api_secret`, keep that access.
 
 `shared` is a boolean for an API key that a gateway in front of the server gives to many people.
-The gateway puts its own ID for each person in the `X-Client-Id` header, and the server then
-counts the `--local-proxy` tunnels of that API key for each person. Without `shared: true` the
+The gateway puts its own ID for each person in the `X-Client-Id` header. The server then
+counts the `--local-proxy` tunnels of that API key for each person, binds each remote session to
+the person that created it, and shows that ID as `client.discord_id` of the remote session on the
+dashboard. Without `shared: true` the
 server ignores the header, because a client that connects to the server directly can set any
 value. Set it only when the gateway always replaces the header that the client sends.
 
@@ -444,7 +453,7 @@ serve:
       services: [EXAMPLE1]
       server_vault: [EXAMPLE1]    # the client's device licenses; the server vault still serves keys
     d7e8f9a0:
-      shared: true                # a gateway gives this key to many people; tunnels count per X-Client-Id
+      shared: true                # a gateway gives this key to many people; tunnels and sessions are per X-Client-Id
 ```
 
 !!! note "`dl` keys inside `serve`"

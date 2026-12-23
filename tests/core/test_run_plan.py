@@ -173,9 +173,9 @@ def test_session_request_keeps_the_create_body_an_older_server_reads() -> None:
         (
             "dl_params",
             {
-                "lang": ["orig"],
+                "lang": [],
                 "v_lang": [],
-                "a_lang": [],
+                "a_lang": ["best"],
                 "s_lang": ["all"],
                 "acodec": [],
                 "forced_subs": False,

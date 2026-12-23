@@ -50,7 +50,8 @@ A subtitle download does more than save a file. Once the bytes are on disk, unsh
 format-appropriate clean-up to make a single, valid file:
 
 - **Encoding**: unshackle forces non-boxed subtitles to UTF-8, and unescapes stray
-  `&lrm;` / `&rlm;` bidirectional entities.
+  `&lrm;` / `&rlm;` bidirectional entities. In an HLS track, it does this for each segment, after
+  the decryption.
 - **Segment merging**: when a WebVTT or boxed subtitle arrives as many DASH/HLS
   segments, unshackle merges the segments back into one continuous document with
   correct timing. A cue that a segment boundary cuts in two comes out as one cue.
@@ -246,6 +247,11 @@ Pick `filter-subs` when you want lyrics gone as well. Keep `auto` or install Sub
 you want to read along with the songs. For CC tracks, which are often all caps, keep `auto` or
 install SubtitleEdit: `filter-subs` reads all-caps text before a colon as a speaker label and
 removes it, so `MEET ME AT 10:00` becomes `00`.
+
+Japanese and Chinese SDH tracks mark sound effects and speaker labels with full-width brackets,
+such as `（雷鳴）`. No engine reads them, so unshackle removes them first, for each engine, and keeps
+the ruby readings of a Japanese track. Read
+[Full-width brackets](../reference/configuration/download.md#full-width-brackets).
 
 !!! note "Why `convert_before_strip` exists"
     `subby` and `filter-subs` read only SRT. Under `subby`, and under `auto` without SubtitleEdit,
@@ -447,6 +453,21 @@ Show.S01E01.1080p.WEB.en.srt
 Show.S01E01.1080p.WEB.2.en.srt
 ```
 
+When one title gives more than one output file, each file gets its own copy of the sidecar files,
+named after it. This also applies when two output files differ only in the audio codec or the
+[number](output-and-naming.md) that unshackle adds to the name:
+
+```text
+Show.S01E01.WEB.mkv
+Show.S01E01.WEB.en.srt
+Show.S01E01.WEB.FLAC.mkv
+Show.S01E01.WEB.FLAC.en.srt
+```
+
+Jellyfin and Kodi compare only the start of the name, so they also list the second sidecar file for
+`Show.S01E01.WEB.mkv`. To prevent this, put the audio codec or the quality in the
+[output template](output-and-naming.md).
+
 !!! note "Kodi and region tags"
     Kodi splits a sidecar name at each `.`, `-` and space, and reads the language from the
     end. It reads `pt-BR` as Breton, `fr-CA` as Catalan and `zh-TW` as Twi.
@@ -503,18 +524,67 @@ an anchor, and an unquoted number is not read as a colour.
 
 The font must be on your system or in [`directories.fonts`](../reference/configuration/directories.md),
 in a folder with the family name, for example `fonts/Noto Sans/NotoSans-Regular.ttf`. unshackle
-attaches it to the MKV, as described below.
+attaches the font files of that folder that the subtitle uses, as described below.
 
 ## Fonts for styled subtitles
 
-Styled SSA/ASS subtitles reference specific fonts by name. When unshackle muxes such a
-subtitle it scans it for the fonts it uses and attaches the matching font files to the
-Matroska output so the styling renders correctly on playback. On Linux and macOS it finds
-installed TTF, OTF, TTC and OTC files. A collection (TTC or OTC) can hold several families, and
-unshackle attaches the file once for all of them. When a family has several files, unshackle
-attaches the Regular face. If a referenced font is
-not available locally, unshackle logs the missing font names and suggests installing the
-relevant font packages.
+Styled SSA/ASS subtitles name their fonts. When unshackle muxes such a subtitle, it attaches
+the font files that the subtitle uses to the Matroska output, so that the text shows in the
+correct font on playback. Windows, Linux and macOS use the same rules. On Linux and macOS unshackle
+finds the installed TTF, OTF, TTC and OTC files, also through linked folders.
+
+- Only the `Dialogue` lines count. A line uses the font of its style, of each `\r` style and
+  of each `\fn` font in its override tags. A style that no line uses brings no font.
+- A family name, such as `Arial`, attaches the faces that the lines ask for: Regular, Bold,
+  Italic or Bold Italic. A `\b` or `\i` tag in a line adds both values for the fonts of that
+  line. When the family has no file for a face that a line asks for, unshackle attaches each
+  face of the family, and the subtitle renderer makes the missing face from one of them.
+- A full name or a PostScript name, such as `Arial Bold` or `Arial-BoldMT`, attaches the file
+  of that face only.
+- unshackle attaches each file once, for all subtitle tracks of a title. A collection (TTC or
+  OTC) can hold several families, and unshackle attaches the file once for all of them.
+- A font in a folder of `directories.fonts` comes first. A full name such as
+  `Noto Sans Bold` also finds the folder `Noto Sans`. When a name inside the font files of the
+  folder matches, unshackle attaches only the faces that the lines ask for. Otherwise it
+  attaches each font file of the folder.
+
+### Missing fonts
+
+When a font is not installed, unshackle attaches only a metric-compatible substitute: a font
+with the same character widths, which fontconfig puts in place of the missing font, so the
+subtitle renderer on Linux uses it. The substitutes are Liberation Sans or Arimo for Arial,
+Liberation Serif or Tinos for Times New Roman, Liberation Mono or Cousine for Courier New,
+Gelasio for Georgia, Carlito for Calibri and Caladea for Cambria. The case of the font name does
+not matter. The log names each substitute once.
+
+Some Arabic, Chinese, Vietnamese, Thai and Korean subtitles ask for a script font that few systems
+have: `Adobe Arabic`, `Arial Unicode MS`, `Noto Sans Thai` or `Noto Sans KR`. When one of these
+fonts is missing, unshackle makes small copies of the installed fonts that have the characters of
+the subtitle, such as Noto Sans Arabic, Noto Sans CJK, Segoe UI or Microsoft YaHei. Each copy holds
+only the characters that the subtitle uses and has the name that the subtitle asks for, because
+the subtitle renderer ignores a font with another name. unshackle writes the copies to the
+`directories.temp` folder, attaches them and deletes them after the mux. The installed fonts do
+not change. The log names the source fonts in one line. libass, the subtitle renderer of mpv, VLC and FFmpeg,
+shows the text with these copies.
+
+A copy takes the place of the real font on playback, also on a system that has the real font. If
+you have the real font, put it in a folder of `directories.fonts` with the family name, for example
+`fonts/Adobe Arabic/AdobeArabic-Regular.otf`. unshackle then attaches that font and makes no copy.
+When no installed font has some of the characters, unshackle logs a warning with the number of
+characters and shows the install advice.
+
+For each other missing font, unshackle logs a warning and attaches nothing. On playback, a system
+without the font shows the text in a fallback font. Where `apt` is on the `PATH`,
+unshackle shows the `apt install` command for the packages that give the missing fonts. On
+other systems it logs one line with the missing fonts that a free package gives.
+
+!!! tip "Install the missing fonts"
+    - Debian or Ubuntu: `sudo apt install ttf-mscorefonts-installer` installs Arial, Times New
+      Roman, Courier New, Georgia, Trebuchet MS, Verdana and the other core fonts.
+    - Debian or Ubuntu: `sudo apt install fonts-noto-core fonts-noto-cjk` installs the free fonts
+      that unshackle copies for Arabic, Thai, Chinese and Korean subtitles.
+    - WSL: Windows has the fonts in `C:\Windows\Fonts`. Link that folder into your font folder:
+      `ln -s /mnt/c/Windows/Fonts ~/.local/share/fonts/windows`.
 
 ## Subtitle configuration
 
@@ -560,7 +630,9 @@ Two keys read as if they control markup, and do not:
   either way.
 - **`convert_before_strip`** applies to SDH stripping, not to your output format. It
   converts the working copy to SRT so `subby` and `filter-subs` can read it. Turning it
-  off leaves the SDH cues in anything that is not already SRT.
+  off leaves the SDH cues in anything that is not already SRT. A track with
+  [full-width brackets](../reference/configuration/download.md#full-width-brackets) is
+  converted all the same.
 
 !!! tip "SubtitleEdit is optional but recommended"
     Several high-fidelity paths (the best-quality conversions and the SubtitleEdit SDH
@@ -591,8 +663,9 @@ knowing when working with subtitle tracks in code:
   `config.subtitle["sdh_method"]`.
 - **`parse(data, codec)`**: the central parser, returning a `pycaption.CaptionSet`. It
   handles the boxed DASH formats, SAMI, and the WebVTT repair helpers.
-- **`extract_fonts(text)`**: returns the set of font names referenced by an ASS/SSA
-  subtitle, used to decide which fonts to attach at mux time.
+- **`used_fonts(text)`**: returns a dict that maps each `(name, bold, italic)` face that the
+  `Dialogue` lines of an ASS/SSA subtitle can ask for to the characters of the lines that use
+  it. `dl` attaches the font files of these faces at mux time.
 
 The conversion backends (`SubtitleEditBackend`, `SubbyBackend`, `Pysubs2Backend`,
 `PycaptionBackend`) each have a small protocol (`is_available()`, `can_convert()`,

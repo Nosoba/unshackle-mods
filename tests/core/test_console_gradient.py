@@ -50,12 +50,11 @@ def test_gradient_text_preserves_whitespace_without_colour_stop() -> None:
 
 def test_upstream_theme_disables_random_gradient(monkeypatch: pytest.MonkeyPatch) -> None:
     import unshackle.core.console as console_module
-    from unshackle.core.themes import DEFAULT_THEME, resolve_palette
+    from unshackle.core.themes import DEFAULT_THEME, load_theme
 
     assert DEFAULT_THEME == "mods"
-    assert resolve_palette("mods") is not None
-    assert resolve_palette("mods") != resolve_palette("catppuccin-mocha")
-    assert resolve_palette("mods")["pink"] == "#ff2a8d"
+    assert load_theme("mods")[0]["pink"] == "#ff2a8d"
+    assert load_theme("catppuccin-mocha")[0]["pink"] == "#f5c2e7"
     monkeypatch.setattr(console_module, "mods_theme", False)
     with patch("unshackle.core.console.random.sample", side_effect=AssertionError("unexpected gradient")):
         assert gradient_text("Plain theme").plain == "Plain theme"

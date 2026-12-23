@@ -34,7 +34,7 @@ from unshackle.core.utils.subprocess import tool_reason
 if TYPE_CHECKING:
     from unshackle.core.api.job_channel import ProgressSink
 
-MuxOutput = tuple[Path, Audio.Codec | None]
+MuxOutput = tuple[Path, Path]
 
 
 def group_videos_by_variant(videos: list[Video], *, merge: bool) -> list[list[Video]]:
@@ -114,15 +114,17 @@ def mux_title(
     generate_dv: bool,
     progress_sink: ProgressSink | None,
     write_sidecars: Callable[[str, Path], list[Path]] | None,
-) -> tuple[list[MuxOutput], dict[Path | None, list[Path]]]:
+) -> tuple[list[MuxOutput], dict[Path, list[Path]]]:
     """Mux the tracks of a title, then delete them; the muxed files and the sidecar files of each.
 
-    Each output is a muxed file with the audio codec it holds when the audio is split by codec.
-    A failed mux stops the run with RunStopped, whose reason names the muxer, its exit, its error and the free space
-    of a nearly full temp volume, read before the temp files go.
+    Each output is a muxed file and the final path that the caller moves it to. Its sidecar files are
+    already in the folder of that path and have its name.
+    A failed mux, or one that wrote no file, stops the run with RunStopped, whose reason names the muxer, its exit,
+    its error and the free space of a nearly full temp volume, read before the temp files go. A failing exit of one file
+    is the reason before the missing file of another.
     """
     outputs: list[MuxOutput] = []
-    sidecars: dict[Path | None, list[Path]] = {}
+    sidecars: dict[Path, list[Path]] = {}
     progress = Progress(
         TextColumn("[progress.description]{task.description}"),
         SpinnerColumn(finished_text=""),
@@ -316,16 +318,16 @@ def mux_title(
 
             mux_results = [f.result() for f in mux_futures]
             failure: str | None = None
-            for (_, _, audio_codec), (muxed_path, return_code, errors) in zip(
-                multiplex_tasks, mux_results, strict=True
-            ):
-                outputs.append((muxed_path, audio_codec))
-                failed = return_code >= 2 or return_code < 0
+            for muxed_path, return_code, errors in sorted(mux_results, key=lambda result: result[1] in (0, 1)):
+                bad_exit = return_code not in (0, 1)
+                failed = bad_exit or not muxed_path.exists()
                 error_lines = [e for e in errors if not e.startswith("#GUI#warning")]
                 if failed and not failure:
                     tool = "MP4Box" if muxed_path.suffix == ".mp4" else "mkvmerge"
                     exit_text = f"signal {-return_code}" if return_code < 0 else f"exit {return_code}"
                     reason = tool_reason("\n".join(e.removeprefix("#GUI#error") for e in error_lines))
+                    if not reason and not bad_exit:
+                        reason = "wrote no file"
                     failure = f"{tool} failed ({exit_text}){f': {reason}' if reason else ''}"
                 elif not failed and (return_code == 1 or errors):
                     log.warning("mkvmerge had at least one warning or error, continuing anyway...")
@@ -341,32 +343,33 @@ def mux_title(
                 stopped.reason += low_free_space(stopped)
                 raise stopped
 
-            if write_sidecars:
-                sidecar_targets: list[tuple[Path | None, str, Path]] = []
-                for path, _ in outputs:
-                    media_info = MediaInfo.parse(path)
-                    sidecar_targets.append((path, placement.name(media_info), placement.folder(media_info)))
-                if not sidecar_targets:
-                    sidecar_targets.append((None, str(title), placement.folder(None)))
+            for (_, _, audio_codec), (muxed_path, _, _) in zip(multiplex_tasks, mux_results, strict=True):
+                final_path = placement.output_file(muxed_path, MediaInfo.parse(muxed_path), audio_codec)
+                outputs.append((muxed_path, final_path))
 
+            if write_sidecars:
                 with console.status("Saving subtitle sidecar files..."):
-                    first_path, first_base, first_dir = sidecar_targets[0]
-                    first_dir.mkdir(parents=True, exist_ok=True)
-                    created = write_sidecars(first_base, first_dir)
+                    first_path, first_final = outputs[0]
+                    created = write_sidecars(first_final.stem, first_final.parent)
                     if created:
                         sidecars[first_path] = list(created)
                         log.info(f"Saved {len(created)} sidecar subtitle files")
 
-                    for sidecar_path, base_filename, sidecar_dir in sidecar_targets[1:]:
-                        sidecar_dir.mkdir(parents=True, exist_ok=True)
+                    sources = {path: path for path in created}
+                    for muxed_path, final_path in outputs[1:]:
                         copies = []
                         for source in created:
-                            target = sidecar_dir / f"{base_filename}{source.name[len(first_base) :]}"
+                            tail = source.name[len(first_final.stem) :]
+                            target = final_path.with_name(f"{final_path.stem}{tail}")
+                            n = 2
+                            while sources.setdefault(target, source) != source:
+                                target = final_path.with_name(f"{final_path.stem}.{n}{tail}")
+                                n += 1
                             if target != source:
                                 shutil.copy2(source, target)
                             copies.append(target)
                         if copies:
-                            sidecars[sidecar_path] = copies
+                            sidecars[muxed_path] = copies
                             log.info(f"Saved {len(copies)} sidecar subtitle files")
 
             for track in title.tracks:

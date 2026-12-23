@@ -183,8 +183,13 @@ styles: `Device Type`/`device_type`, `System ID`/`system_id`, `Security Level`/`
     unshackle does not send upstream's `HEAD` request or examine the `Server` response
     header, so the server can operate behind a reverse proxy or a CDN that removes or
     changes that header. Thus a `host` that is not a serve API fails at the first licence
-    request, not when unshackle loads the CDM. On a redirect to a different host or port,
-    unshackle removes the `secret` from the request.
+    request, not when unshackle loads the CDM.
+
+!!! note "Redirects to another host"
+    For each remote CDM type, unshackle sends no API key or `secret` on a redirect to a
+    different host, port or scheme, except from `http` to `https` on the default ports. It refuses
+    an HTTP 307 or 308 to such a host when the request has a body, as a challenge does.
+    Set `host` to the final address.
 
 !!! warning "PlayReady `host` needs a `/playready` suffix"
     pyplayready's `RemoteCdm` treats `host` as a base URL and appends its own endpoint paths,
@@ -294,7 +299,9 @@ segment goes away. The output file is the same either way.
 This works with `mp4decrypt` only. Set [`decryption`](#decryption) to `mp4decrypt` for the
 service (or as the default); with `shaka` the option has no effect, because shaka-packager
 cannot decrypt a segment without its init segment. It applies to DASH tracks and to HLS
-tracks that use one init segment, one `EXT-X-KEY` and no `EXT-X-DISCONTINUITY`. Every other
+tracks that use one init segment, one `EXT-X-KEY` and no `EXT-X-DISCONTINUITY`.
+A multi-period DASH track whose content key changes at a period keeps the whole-file decryption for each
+run of periods with one content key. Every other
 track keeps the whole-file decryption, and so does a track whose init segment mp4decrypt
 cannot key by KID when no content key has that KID.
 
