@@ -1326,7 +1326,7 @@ class dl:
         "-al",
         "--a-lang",
         type=LANGUAGE_RANGE,
-        default=[],
+        default="best",
         help="Language wanted for Audio, overrides -l/--lang for audio tracks. Prefix a value with '-' to exclude it, e.g. 'all,-es'.",
     )
     @click.option(
