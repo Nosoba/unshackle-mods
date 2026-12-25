@@ -1,6 +1,7 @@
 # unshackle
 unshackle.yaml
 unshackle.yml
+unshackle/config_romaji.txt
 !unshackle/themes/unshackle.yaml
 update_check.json
 *.mkv
