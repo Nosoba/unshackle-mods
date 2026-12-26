@@ -152,6 +152,7 @@ calls.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `theme` | str | `default` (the `mods` theme) | Colour theme for all CLI output: banner, logs, progress bars, and help screens. The shipped themes are `mods` (this fork's vibrant palette with gradient banner, log and track labels), `unshackle`, `unshackle-animated`, `rainbow`, `nord`, `catppuccin-mocha`, `dracula`, `flexoki`, `gruvbox`, `monokai`, `one-dark`, `solarized-dark` and `tokyo-night`. `default` resolves to `mods`. Any other name is a theme file in [`directories.themes`](directories.md). Case-insensitive; underscores work in place of hyphens. An unknown name or a theme file that is not valid falls back to `mods` with a warning. List the themes with `unshackle env theme`. See [Themes](../../guide/themes.md). |
+| `animation` | bool | `true` | Keep the moving banner animation above `dl` output on interactive colour terminals. Set `false` to print the banner once without the live animation. |
 | `wide_output` | bool | `false` | Print all console output (rules, logs, listings and progress bars) at the terminal width. The download and mux progress bars fill the line. When `false`, the output folds at 80 columns and these bars are 40 cells wide. The `env` listings use the terminal width and uncaught tracebacks use 80 columns, whatever the value. |
 
 ---

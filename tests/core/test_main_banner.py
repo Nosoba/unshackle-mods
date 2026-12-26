@@ -19,3 +19,16 @@ def test_banner_prints_to_a_legacy_code_page_stream(monkeypatch: pytest.MonkeyPa
     print_banner()
 
     assert "▄".encode() in buffer.getvalue()
+
+
+def test_animation_false_disables_pinned_banner(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unshackle.core import console as console_module
+    from unshackle.core.__main__ import pins_banner
+    from unshackle.core.config import config
+    from unshackle.core.console import PinnedLive
+
+    monkeypatch.setattr(config, "animation", False)
+    monkeypatch.setattr(console_module, "theme_gradients", {"banner": ("#ff0000",)})
+    monkeypatch.setattr(PinnedLive, "wanted", staticmethod(lambda live_console: True))
+
+    assert not pins_banner("dl", [])

@@ -61,7 +61,12 @@ def pins_banner(subcommand: str | None, args: list[str]) -> bool:
     It needs a theme with a banner gradient and a colour terminal. Help prints while Click parses the arguments,
     and the pinned area would wrap it again at its own width; usage errors print after the pinned area closes.
     """
-    if subcommand != "dl" or not console_module.theme_gradients.get("banner") or not PinnedLive.wanted(console):
+    if (
+        not config.animation
+        or subcommand != "dl"
+        or not console_module.theme_gradients.get("banner")
+        or not PinnedLive.wanted(console)
+    ):
         return False
     help_options: list[str] = context_settings["help_option_names"]  # type: ignore[assignment]
     return not set(args) & set(help_options)
